@@ -13403,12 +13403,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (Option.isNone(session) || session.value.hasPendingBackgroundWorkForThread === undefined) {
         return false;
       }
-      return yield* (
-        session.value
-          .hasPendingBackgroundWorkForThread(providerThread)
-          // A failed probe cannot confirm that the work ended.
-          .pipe(Effect.catchCause(() => Effect.succeed(true)))
-      );
+      // A failed probe cannot confirm that the work ended.
+      return yield* session.value
+        .hasPendingBackgroundWorkForThread(providerThread)
+        .pipe(Effect.catchCause(() => Effect.succeed(true)));
     });
     for (const item of pendingBackgroundTurnItems({
       turnItems: input.projection.turnItems,
@@ -16748,6 +16746,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
+    }
+
+    if (
+      threadDispatch.nativeOmpThreads.size > 0 &&
+      command.type !== "thread.visit" &&
+      (threadDispatch.nativeOmpThreads.has(commandThreadId(command)) ||
+        ("sourceThreadId" in command &&
+          threadDispatch.nativeOmpThreads.has(command.sourceThreadId)) ||
+        sideChatIds.some((id) => threadDispatch.nativeOmpThreads.has(id)))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Quit native OMP before changing this thread in chat.",
+      });
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.

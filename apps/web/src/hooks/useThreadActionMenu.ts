@@ -9,8 +9,14 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import { canOpenNativeOmpTerminal } from "@t3tools/client-runtime/state/shell";
+import { terminalEnvironment } from "../state/terminal";
+import { useAtomCommand } from "../state/use-atom-command";
+import { useRightPanelStore } from "../rightPanelStore";
 import {
   AuthOrchestrationOperateScope,
+  AuthTerminalOperateScope,
+  NATIVE_OMP_TERMINAL_ID,
   type ScopedThreadRef,
   type ThreadId,
   type ContextMenuSource,
@@ -35,6 +41,7 @@ import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orc
 import { readEnvironmentScope } from "../state/session";
 import {
   readEnvironmentServerConfigLoaded,
+  readEnvironmentServerConfig,
   readEnvironmentSupportsAutoSettleOptOut,
   readThreadShell,
   useProjects,
@@ -75,6 +82,7 @@ export function useThreadActionMenu(input: {
   const { threadRef, projectCwd, onStartRename, onFind, canShareWithGuest } = input;
   const router = useRouter();
   const projects = useProjects();
+  const openTerminal = useAtomCommand(terminalEnvironment.open, { reportFailure: false });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const logicalProjectKeyByPhysicalKey = buildPhysicalToLogicalProjectKeyMap({
@@ -133,9 +141,17 @@ export function useThreadActionMenu(input: {
     };
     const isRegeneratingTitle = thread.titleRegeneration != null;
     const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
+    const canOpenOmp = () =>
+      projectCwd !== null &&
+      readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope) &&
+      canOpenNativeOmpTerminal(
+        readEnvironmentServerConfig(threadRef.environmentId),
+        readThreadShell(threadRef),
+      );
     const items = buildThreadActionMenuItems({
       canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
       canTriage: threadTriagePermitted(threadRef.environmentId),
+      canOpenOmp: canOpenOmp(),
       canFind: onFind !== undefined,
       canRename: onStartRename !== undefined,
       branch: thread.branch ?? null,
@@ -195,6 +211,24 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "open-omp": {
+          if (!projectCwd || !canOpenOmp()) return;
+          const opened = await openTerminal({
+            environmentId: threadRef.environmentId,
+            input: {
+              threadId: threadRef.threadId,
+              nativeOmpThreadId: threadRef.threadId,
+              terminalId: NATIVE_OMP_TERMINAL_ID,
+              cwd: thread.worktreePath ?? projectCwd,
+            },
+          });
+          if (opened._tag === "Success") {
+            useRightPanelStore.getState().openTerminal(threadRef, NATIVE_OMP_TERMINAL_ID);
+          } else if (opened._tag === "Failure" && !isAtomCommandInterrupted(opened)) {
+            failureToast(m(msg("Terminal unavailable")), squashAtomCommandFailure(opened));
+          }
+          return;
+        }
         case "find":
           onFind?.(threadRef);
           return;

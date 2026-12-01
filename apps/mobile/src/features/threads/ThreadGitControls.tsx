@@ -109,6 +109,7 @@ export type ThreadGitControlsProps = ThreadGitMenuProps & {
   readonly projectScripts: ReadonlyArray<ProjectScript>;
   readonly terminalSessions: ReadonlyArray<TerminalMenuSession>;
   readonly onOpenTerminal: (terminalId?: string | null) => void;
+  readonly onOpenOmp?: (() => void) | undefined;
   readonly onOpenNewTerminal: () => void;
   readonly onRunProjectScript: (script: ProjectScript) => Promise<void>;
 };
@@ -286,6 +287,17 @@ export function threadTerminalMenu(
     icon: "terminal",
     separateBackground: false,
     items: [
+      ...(props.onOpenOmp
+        ? [
+            {
+              id: "open-omp",
+              title: resolve(msg("Open OMP")),
+              icon: "terminal",
+              subtitle: resolve(msg("Quit OMP to return to chat.")),
+              onPress: props.onOpenOmp,
+            },
+          ]
+        : []),
       ...(props.projectScripts.length > 0
         ? props.projectScripts.map((script) => ({
             id: `script-${script.id}`,

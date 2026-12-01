@@ -4684,6 +4684,8 @@
   "7d0aa349995b0bc6": "{count, plural, other {领先 {count} 个}}",
   "f8cb163ff48bdbd3": "{count, plural, other {落后 {count} 个}}",
   "5c78a8ae7b71af1d": "终端",
+  "04c3a90af4ffdbc7": "打开 OMP",
+  "86f7920d23f2785d": "退出 OMP 即可返回聊天。",
   "45320f318da24812": "没有项目脚本",
   "251d4fc7db62f7a0": "此项目尚无已保存的脚本",
   "3cdbe75d7f50b18f": "为此会话启动另一个 shell",

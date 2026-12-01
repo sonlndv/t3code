@@ -1975,6 +1975,17 @@ layer("ProviderEventIngestorV2", (it) => {
       assert.equal(threadEvents[0]?.threadId, childThreadId);
       assert.equal(messageEvents[0]?.type, "message.updated");
       assert.equal(messageEvents[0]?.threadId, childThreadId);
+      const sink = yield* EventSink.EventSinkV2;
+      yield* sink.write({ events: [rootEvent, ...threadEvents, ...messageEvents] });
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const reopened = yield* projections.getThreadProjection(childThreadId);
+      assert.isNull(reopened.thread.activeProviderThreadId);
+      assert.equal(reopened.thread.lineage.parentThreadId, rootEvent.threadId);
+      assert.deepEqual(
+        reopened.messages.map((message) => [message.role, message.text]),
+        [["assistant", "Subagent result"]],
+      );
+      assert.isEmpty((yield* projections.getThreadProjection(rootEvent.threadId)).messages);
     }),
   );
 

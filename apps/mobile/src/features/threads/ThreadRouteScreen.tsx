@@ -6,6 +6,9 @@ import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
 import { useWorktreeSetup } from "./use-worktree-setup";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import { canOpenNativeOmpTerminal } from "@t3tools/client-runtime/state/shell";
+import { useOpenNativeOmpTerminal } from "../terminal/useOpenNativeOmpTerminal";
+import { hasNativeTerminalSurface } from "../terminal/nativeTerminalModule";
 import { AppBar } from "../../components/ui/AppBar";
 import {
   StackActions,
@@ -33,6 +36,7 @@ import {
   isProviderNativeSubagentThread,
   MessageId,
   ThreadId,
+  NATIVE_OMP_TERMINAL_ID,
   type ProjectScript,
 } from "@t3tools/contracts";
 import {
@@ -390,6 +394,7 @@ function ThreadRouteContent(
     selectedThread?.environmentId ?? null,
     AuthTerminalOperateScope,
   );
+  const { openOmp } = useOpenNativeOmpTerminal();
   const selectedThreadDetailState = props.selectedThreadDetailState;
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
   const { selectedThreadCwd } = useSelectedThreadWorktree();
@@ -837,6 +842,15 @@ function ThreadRouteContent(
     canOpenTerminal:
       Boolean(selectedThreadProject?.workspaceRoot) && (canReadTerminal || canOperateTerminal),
     canOperateTerminal,
+    onOpenOmp:
+      selectedThread &&
+      selectedThreadProject &&
+      canOperateTerminal &&
+      canOperateThread &&
+      hasNativeTerminalSurface() &&
+      canOpenNativeOmpTerminal(routeEnvironmentRuntime?.serverConfig, selectedThread)
+        ? () => void openOmp(selectedThread, selectedThreadProject.workspaceRoot)
+        : undefined,
     canOpenFiles: Boolean(selectedThreadProject?.workspaceRoot),
     projectScripts: selectedThreadProject
       ? resolveProjectScripts(
@@ -844,7 +858,9 @@ function ThreadRouteContent(
           selectedThreadProject,
         )
       : [],
-    terminalSessions: terminalMenuSessions,
+    terminalSessions: terminalMenuSessions.filter(
+      (session) => session.terminalId !== NATIVE_OMP_TERMINAL_ID,
+    ),
     onOpenTerminal: handleOpenTerminal,
     onOpenNewTerminal: handleOpenNewTerminal,
     onRunProjectScript: handleRunProjectScript,

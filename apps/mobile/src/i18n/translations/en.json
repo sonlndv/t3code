@@ -4704,6 +4704,8 @@
   "7d0aa349995b0bc6": "{count, plural, one {{count} ahead} other {{count} ahead}}",
   "f8cb163ff48bdbd3": "{count, plural, one {{count} behind} other {{count} behind}}",
   "5c78a8ae7b71af1d": "Terminal",
+  "04c3a90af4ffdbc7": "Open OMP",
+  "86f7920d23f2785d": "Quit OMP to return to chat.",
   "45320f318da24812": "No project scripts",
   "251d4fc7db62f7a0": "This project has no saved scripts yet",
   "3cdbe75d7f50b18f": "Start another shell for this thread",

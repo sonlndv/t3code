@@ -5,6 +5,7 @@ import * as NodeZlib from "node:zlib";
 import {
   AgentSessionImportSource,
   AgentSessionScanError,
+  AgentSessionSource,
   ClaudeSettings,
   CodexSettings,
   ProviderDriverKind,
@@ -42,7 +43,12 @@ import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.t
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
+import { OmpSettings } from "@t3tools/provider-pi/settings";
+import {
+  ompSessionDirectories,
+  piHome,
+  resolvePiSessionsDir,
+} from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
@@ -115,6 +121,7 @@ const TranscriptMessage = Schema.Struct({
   role: Schema.optional(Schema.String),
   content: Schema.optional(Schema.Union([Schema.String, Schema.Array(TranscriptContentBlock)])),
   model: Schema.optional(Schema.String),
+  provider: Schema.optional(Schema.String),
 });
 
 const CodexTurnMetadata = Schema.Struct({
@@ -127,6 +134,7 @@ const TranscriptRecord = Schema.Struct({
   id: Schema.optional(Schema.String),
   parentId: Schema.optional(Schema.NullOr(Schema.String)),
   name: Schema.optional(Schema.String),
+  title: Schema.optional(Schema.NullOr(Schema.String)),
   timestamp: Schema.optional(Schema.String),
   cwd: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
@@ -159,6 +167,7 @@ const CodexSessionIndexEntry = Schema.Struct({
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
+const decodeOmpSettings = Schema.decodeUnknownOption(OmpSettings);
 const decodeTranscriptRecord = Schema.decodeUnknownOption(Schema.fromJsonString(TranscriptRecord));
 const decodeTranscriptValue = Schema.decodeUnknownOption(TranscriptRecord);
 const decodePiEntryLinks = Schema.decodeUnknownOption(
@@ -168,12 +177,20 @@ const decodePiEntryLinks = Schema.decodeUnknownOption(
     parentId: TranscriptRecord.fields.parentId,
   }),
 );
+const hasOmpRuntime = Schema.is(
+  Schema.Struct({ runtime: Schema.Struct({ version: Schema.String }) }),
+);
+const hasAssistantRole = Schema.is(
+  Schema.Struct({ message: Schema.Struct({ role: Schema.Literal("assistant") }) }),
+);
 const selectTranscriptPath = createTranscriptJsonSelector(TranscriptRecord);
 // Only the fields extractCwd reads, so a cwd record carrying a large image stays small in memory.
 const selectCwdPath = createTranscriptJsonSelector(
   Schema.Struct({
     cwd: Schema.String,
     type: Schema.String,
+    runtime: Schema.Struct({ version: Schema.String }),
+    message: Schema.Struct({ role: Schema.String }),
     payload: Schema.Struct({
       cwd: Schema.String,
       source: Schema.Struct({ subagent: Schema.Null, subAgent: Schema.Null }),
@@ -253,7 +270,7 @@ export class AgentSessionScanner extends Context.Service<
   }
 >()("t3/project/AgentSessionScanner") {}
 
-type AgentSessionSource = AgentSessionProjectCandidate["sources"][number];
+const usesPiJournal = (source: AgentSessionSource) => source === "pi" || source === "omp";
 
 interface RawCandidate {
   readonly cwd: string;
@@ -573,14 +590,16 @@ function parseAgentSessionRecords(
   let providerSessionId =
     input.source === "codex"
       ? ""
-      : input.source === "pi"
+      : usesPiJournal(input.source)
         ? records.find((record) => record.type === "session")?.id?.trim() || input.fallbackSessionId
         : (claudeFields.sessionId ?? input.fallbackSessionId);
   // Pi titles a session by its latest session_info on any branch; an empty name clears it.
   const title =
-    input.source === "pi"
-      ? records.findLast((record) => record.type === "session_info")?.name?.trim() || null
-      : (claudeFields.title ?? null);
+    input.source === "omp"
+      ? records.find((record) => record.type === "title")?.title?.trim() || null
+      : input.source === "pi"
+        ? records.findLast((record) => record.type === "session_info")?.name?.trim() || null
+        : (claudeFields.title ?? null);
   let model = claudeFields.model ?? null;
   let derivedTitle: string | undefined;
   // Names a session whose only request was a bare command, such as `/review`.
@@ -681,10 +700,18 @@ function parseAgentSessionRecords(
   };
 
   let recordIndex = -1;
-  for (const record of input.source === "pi" ? activePiBranch(records) : records) {
+  for (const record of usesPiJournal(input.source) ? activePiBranch(records) : records) {
     recordIndex += 1;
-    if (input.source === "pi") {
+    if (usesPiJournal(input.source)) {
       if (!isPiConversationRecord(record)) continue;
+      if (
+        input.source === "omp" &&
+        record.message.role === "assistant" &&
+        record.message.provider &&
+        record.message.model
+      ) {
+        model = `${record.message.provider}/${record.message.model}`;
+      }
       const text = extractText(record.message.content);
       if (text.length === 0) continue;
       retainMessage({
@@ -822,7 +849,7 @@ function shouldRetainDecodedRecord(
   record: DecodedTranscriptRecord,
 ): boolean {
   // Any Pi entry can be a link on the active branch.
-  if (source === "pi") return true;
+  if (usesPiJournal(source)) return true;
   if (source === "claudeAgent") {
     if (isHiddenClaudeRecord(record) || (record.type !== "user" && record.type !== "assistant")) {
       return false;
@@ -888,7 +915,7 @@ function extractCwd(parsed: unknown, source: AgentSessionSource): string | null 
   if (typeof parsed !== "object" || parsed === null) return null;
 
   const record = parsed as Record<string, unknown>;
-  if (source === "pi") {
+  if (usesPiJournal(source)) {
     return record.type === "session" && typeof record.cwd === "string"
       ? record.cwd.trim() || null
       : null;
@@ -1296,10 +1323,14 @@ export const make = Effect.gen(function* () {
             // Claude writes cwd before message, so a record with a large image need not be read to its end.
             // Pi uses a small header, which must be complete before its cwd is trusted.
             let topLevelCwd: string | null = null;
+            let hasOmpTitle = false;
+            let piHeaderCwd: string | null = null;
+            // A valid Pi header needs no assistant record. OMP needs a positive journal marker.
+            const unmarkedCwd = () => (source === "pi" ? piHeaderCwd : null);
             const createReader = () =>
               createTranscriptJsonReader(reserveSelected, selectCwdPath, {
                 onTopLevelString: (key, value) => {
-                  if (source !== "pi" && key === "cwd" && value.trim().length > 0) {
+                  if (!usesPiJournal(source) && key === "cwd" && value.trim().length > 0) {
                     topLevelCwd ??= value;
                   }
                 },
@@ -1326,6 +1357,21 @@ export const make = Effect.gen(function* () {
               decoder = new TextDecoder();
               recordStarted = false;
               selectedBytes = 0;
+              if (
+                usesPiJournal(source) &&
+                typeof value === "object" &&
+                value !== null &&
+                "type" in value
+              ) {
+                if (value.type === "title") hasOmpTitle = true;
+                if (value.type === "session") piHeaderCwd = extractCwd(value, source) || null;
+                if (piHeaderCwd !== null) {
+                  if (hasOmpTitle || hasOmpRuntime(value))
+                    return source === "omp" ? piHeaderCwd : false;
+                  if (hasAssistantRole(value)) return source === "pi" ? piHeaderCwd : false;
+                }
+                return null;
+              }
               return extractCwd(value, source);
             };
             const scanChunk = (chunk: Uint8Array): string | false | null | undefined => {
@@ -1339,7 +1385,7 @@ export const make = Effect.gen(function* () {
                   if (topLevelCwd !== null) return reserveRecord() ? topLevelCwd : null;
                 }
                 if (newline === -1) return undefined;
-                if (!reserveRecord()) return null;
+                if (!reserveRecord()) return unmarkedCwd();
                 const cwd = finishRecord();
                 if (cwd !== null) return cwd;
                 start = newline + 1;
@@ -1353,13 +1399,13 @@ export const make = Effect.gen(function* () {
                   new TranscriptParseError({ filePath: transcript.filePath, cause }),
               });
             const readLastRecord = () =>
-              !recordStarted || !reserveRecord() ? null : finishRecord();
+              (recordStarted && reserveRecord() ? finishRecord() : null) ?? unmarkedCwd();
 
             const maxBytes = Math.min(MAX_TRANSCRIPT_SCAN_BYTES, size);
             while (bytesRead < maxBytes) {
               if (budget.bytesRemaining === 0 || budget.operationsRemaining === 0) {
                 budget.truncated = true;
-                return null;
+                return unmarkedCwd();
               }
               const readSize = Math.min(
                 METADATA_READ_BYTES,
@@ -1380,7 +1426,7 @@ export const make = Effect.gen(function* () {
 
             if (bytesRead < size) {
               budget.truncated = true;
-              return null;
+              return unmarkedCwd();
             }
             return yield* parse(readLastRecord);
           }),
@@ -1437,15 +1483,15 @@ export const make = Effect.gen(function* () {
             const finishRecord = () => {
               reader.write(decoder.decode());
               const value = reader.finish();
-              if (source === "pi" && Option.isNone(cwd)) {
+              if (usesPiJournal(source) && Option.isNone(cwd)) {
                 cwd = Option.fromNullOr(extractCwd(value, source) || null);
               }
               const decoded = decodeTranscriptValue(value);
-              if (Option.isNone(decoded) && source === "pi") {
+              if (Option.isNone(decoded) && usesPiJournal(source)) {
                 // Pi accepts messages this schema rejects, such as null content; keep their tree links.
                 records.push(...Option.toArray(decodePiEntryLinks(value)));
               } else if (Option.isSome(decoded)) {
-                if (source !== "pi" && Option.isNone(cwd)) {
+                if (!usesPiJournal(source) && Option.isNone(cwd)) {
                   cwd = Option.fromNullOr(extractDecodedCwd(decoded.value));
                 }
                 if (source === "claudeAgent") {
@@ -1455,7 +1501,7 @@ export const make = Effect.gen(function* () {
                   if (source === "claudeAgent") {
                     historyBytes += recordBytes - claudeHistory.push(decoded.value, recordBytes);
                   } else if (
-                    source === "pi" &&
+                    usesPiJournal(source) &&
                     decoded.value.type === "message" &&
                     !isPiConversationRecord(decoded.value)
                   ) {
@@ -1798,7 +1844,10 @@ export const make = Effect.gen(function* () {
       return listDirectory(directory);
     };
     const transcripts: Array<TranscriptCandidate> = [];
-    for (const entry of yield* readDirectory(sessionsDir)) {
+    const entries = new Set(yield* readDirectory(sessionsDir));
+    for (const entry of entries) {
+      // A flat OMP journal's sibling folder contains its workers, not independent sessions.
+      if (entries.has(`${entry}.jsonl`)) continue;
       if (operationsRemaining <= 0) {
         truncated = true;
         break;
@@ -1922,7 +1971,7 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     let metadataTruncated = false;
 
-    for (const source of ["claudeAgent", "codex", "pi"] as const) {
+    for (const source of AgentSessionSource.literals) {
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
@@ -1959,24 +2008,30 @@ export const make = Effect.gen(function* () {
           return typeof configured === "string" ? configured : hostEnvironment[name];
         };
 
-        let homePath: string;
-        if (source === "pi") {
+        let paths: ReadonlyArray<string>;
+        if (usesPiJournal(source)) {
           const environment = yield* mergeProviderInstanceEnvironment(
             instance.environment,
             hostEnvironment,
           ).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-          homePath = resolvePiSessionsDir(
-            environment,
-            piHome(environment, homeDir, platform),
-            path,
-          );
+          if (source === "omp") {
+            const config = decodeOmpSettings(instance.config ?? {});
+            if (Option.isNone(config)) continue;
+            paths = yield* ompSessionDirectories(environment, config.value.launchArgs).pipe(
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            );
+          } else {
+            paths = [
+              resolvePiSessionsDir(environment, piHome(environment, homeDir, platform), path),
+            ];
+          }
         } else if (source === "claudeAgent") {
           const config = decodeClaudeSettings(instance.config ?? {});
           if (Option.isNone(config)) continue;
-          homePath = resolveClaudeConfigDir(
-            config.value.homePath,
-            environmentHome("CLAUDE_CONFIG_DIR"),
-          );
+          paths = [
+            resolveClaudeConfigDir(config.value.homePath, environmentHome("CLAUDE_CONFIG_DIR")),
+          ];
         } else {
           const config = decodeCodexSettings(instance.config ?? {});
           if (Option.isNone(config)) continue;
@@ -1990,13 +2045,15 @@ export const make = Effect.gen(function* () {
           const layout = yield* resolveCodexHomeLayout(codexSettings).pipe(
             Effect.provideService(Path.Path, path),
           );
-          homePath = layout.sharedHomePath;
+          paths = [layout.sharedHomePath];
         }
 
-        const homeKey = `${source}\0${yield* directoryIdentity(homePath)}`;
-        if (seenHomes.has(homeKey)) continue;
-        seenHomes.add(homeKey);
-        homes.push({ homePath, providerInstanceId: instanceId });
+        for (const homePath of paths) {
+          const homeKey = yield* directoryIdentity(homePath);
+          if (seenHomes.has(homeKey)) continue;
+          seenHomes.add(homeKey);
+          homes.push({ homePath, providerInstanceId: instanceId });
+        }
       }
 
       const transcriptCandidates: Array<TranscriptCandidate> = [];

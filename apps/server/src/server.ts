@@ -549,6 +549,7 @@ const layerTerminal = TerminalManager.layer(
   ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap,
 ).pipe(
   Layer.provide(layerPtyAdapter),
+  Layer.provide(RuntimeLayer.layerEventSink),
   Layer.provide(layerPortScanner),
   Layer.provide(layerNativeTelemetry),
 );

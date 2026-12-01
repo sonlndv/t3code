@@ -17,7 +17,6 @@ export function completedWorkerForkInput(agent: OrchestrationV2Subagent | null |
   if (
     agent?.status !== "completed" ||
     agent.nativeWorkerSessionId === undefined ||
-    agent.childThreadId !== null ||
     agent.runId === null
   )
     return null;

@@ -1867,7 +1867,7 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
             Layer.mock(EventSink.EventSinkV2)({}),
             IdAllocator.layer,
             Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({}),
-            Layer.mock(ThreadCommandExecutor.ThreadCommandExecutor)({}),
+            ThreadCommandExecutor.layer,
           ),
         ),
       ),

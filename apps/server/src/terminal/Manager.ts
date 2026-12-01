@@ -76,7 +76,8 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
-import * as SqlClient from "effect/sql/SqlClient";
+import { makeNativeOmpLaunch } from "./nativeOmpLaunch.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
@@ -311,6 +312,12 @@ const resizePtyProcess = (
 export interface ShellCandidate {
   shell: string;
   args?: string[];
+}
+
+interface NativeOmpCommand extends ShellCandidate {
+  readonly env?: NodeJS.ProcessEnv;
+  /** Resolves when native session cleanup is complete and chat is writable again. */
+  readonly onSpawn?: (process: PtyAdapter.PtyProcess) => Effect.Effect<void>;
 }
 
 interface TerminalStartInput {
@@ -1805,7 +1812,12 @@ interface TerminalManagerOptions {
   ptyAdapter: PtyAdapter.PtyAdapter["Service"];
   resolveNativeOmpLaunch?: (
     threadId: ThreadId,
-  ) => Effect.Effect<{ cwd: string; command: ShellCandidate }, NativeOmpTerminalError>;
+    env: NodeJS.ProcessEnv,
+  ) => Effect.Effect<
+    { cwd: string; command: NativeOmpCommand },
+    NativeOmpTerminalError,
+    Scope.Scope
+  >;
   shellResolver?: () => string;
   env?: NodeJS.ProcessEnv;
   managedBinaryCacheDir?: string;
@@ -1883,57 +1895,13 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
 export const make = Effect.fn("TerminalManager.make")(function* (
   deriveConfigMap: typeof deriveProviderInstanceConfigMap,
 ) {
-  const { terminalLogsDir, providerStatusCacheDir, baseDir, stateDir, devUrl } =
-    yield* ServerConfig.ServerConfig;
+  const { terminalLogsDir, providerStatusCacheDir, baseDir } = yield* ServerConfig.ServerConfig;
   const ptyAdapter = yield* PtyAdapter.PtyAdapter;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const path = yield* Path.Path;
-  const sql = yield* SqlClient.SqlClient;
-  const executable = yield* HostProcess.ExecutablePath;
-  const standalone = yield* HostProcess.IsExecutable;
-  const entry = (yield* HostProcess.Arguments)[1];
-  const resolveNativeOmpLaunch = Effect.fn("terminal.resolveNativeOmpLaunch")(function* (
-    threadId: ThreadId,
-  ) {
-    if (serverSettings.managedPolicy !== undefined) {
-      return yield* new NativeOmpTerminalError({
-        detail: "Native OMP is unavailable under this server's managed policy.",
-      });
-    }
-    if (!path.isAbsolute(executable) || (!standalone && (!entry || !path.isAbsolute(entry)))) {
-      return yield* new NativeOmpTerminalError({
-        detail: "Cannot locate the running T3 executable.",
-      });
-    }
-    const { readNativeThread } = yield* Effect.promise(() => import("../cli/threadNative.ts"));
-    const target = yield* readNativeThread(threadId).pipe(
-      Effect.provideService(SqlClient.SqlClient, sql),
-      Effect.mapError((error) => new NativeOmpTerminalError({ detail: error.detail })),
-    );
-    if (!path.isAbsolute(target.cwd)) {
-      return yield* new NativeOmpTerminalError({
-        detail: "The saved workspace has no absolute path.",
-      });
-    }
-    return {
-      cwd: target.cwd,
-      command: {
-        shell: executable,
-        args: [
-          ...(!standalone && entry ? [entry] : []),
-          "thread",
-          "native",
-          "--base-dir",
-          baseDir,
-          ...(devUrl && stateDir === path.join(baseDir, "dev") ? ["--dev-url", devUrl.href] : []),
-          "--",
-          threadId,
-        ],
-      },
-    };
-  });
+  const resolveNativeOmpLaunch = yield* makeNativeOmpLaunch();
   const resolveProviderInstanceEnvironment = Effect.fn(
     "terminal.resolveProviderInstanceEnvironment",
   )((rawProviderInstanceId: string, env: Record<string, string> | undefined) =>
@@ -3008,7 +2976,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         args: candidate.args ?? [],
         name: "terminal",
         env: spawnEnv,
-        survivesRestart: true,
+        survivesRestart: session.terminalId !== NATIVE_OMP_TERMINAL_ID,
       })
       .pipe(withShellPreparationTimeout);
 
@@ -3049,7 +3017,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     session: TerminalSessionState,
     input: TerminalStartInput,
     eventType: "started" | "restarted",
-    nativeCommand?: ShellCandidate,
+    nativeCommand?: NativeOmpCommand,
   ) {
     yield* stopProcess(session);
     yield* Effect.annotateCurrentSpan({
@@ -3097,16 +3065,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
                   withShellPreparationTimeout,
                 );
-            const terminalEnv = createTerminalSpawnEnv(
-              baseEnv,
-              session.runtimeEnv,
-              platform,
-              yield* HostProcess.HomeDirectory,
-              session.threadId,
-            );
-            if (nativeCommand && baseEnv.ELECTRON_RUN_AS_NODE === "1") {
-              terminalEnv.ELECTRON_RUN_AS_NODE = "1";
-            }
+            const terminalEnv =
+              nativeCommand?.env ??
+              createTerminalSpawnEnv(
+                baseEnv,
+                session.runtimeEnv,
+                platform,
+                yield* HostProcess.HomeDirectory,
+                session.threadId,
+              );
             // Append managed install directories so agent commands resolve without shadowing user/system tools.
             if (
               !nativeCommand &&
@@ -3144,6 +3111,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             }
             const spawnResult = yield* trySpawn(shellCandidates, terminalEnv, session);
             ptyProcess = spawnResult.process;
+            const nativeReturn = nativeCommand?.onSpawn?.(ptyProcess);
             startedShell = spawnResult.shellLabel;
 
             const processPid = ptyProcess.pid;
@@ -3166,10 +3134,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
                 if (eventsActivated) runFork(drainProcessEvents(session, processPid));
               });
               session.unsubscribeExit = spawnResult.process.onExit((event) => {
-                if (!enqueueProcessEvent(session, processPid, { type: "exit", event })) {
-                  return;
-                }
-                if (eventsActivated) runFork(drainProcessEvents(session, processPid));
+                const exited = () => {
+                  if (!enqueueProcessEvent(session, processPid, { type: "exit", event })) return;
+                  if (eventsActivated) runFork(drainProcessEvents(session, processPid));
+                };
+                if (nativeReturn) runFork(Effect.andThen(nativeReturn, Effect.sync(exited)));
+                else exited();
               });
               eventStamp = advanceEventSequence(session);
               return [undefined, state] as const;
@@ -3508,7 +3478,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const openWithWorkspaceLease = Effect.fn("terminal.openLocked")(function* (
     requestedInput: TerminalOpenInput,
-    nativeCommand?: ShellCandidate,
+    nativeCommand?: NativeOmpCommand,
   ) {
     const terminalId = requestedInput.terminalId;
     yield* assertValidCwd(requestedInput.cwd);
@@ -3662,7 +3632,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const openLocked = (
     input: TerminalOpenInput,
     supportsSnapshotSequenceState?: boolean,
-    nativeCommand?: ShellCandidate,
+    nativeCommand?: NativeOmpCommand,
   ) =>
     withWorkspaceLease(
       path.resolve(input.worktreePath ?? input.cwd),
@@ -3682,12 +3652,39 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (Option.isSome(existing) && existing.value.process) {
       return snapshot(existing.value, supportsSnapshotSequenceState);
     }
-    const launch = yield* options.resolveNativeOmpLaunch(input.nativeOmpThreadId);
-    return yield* openLocked(
-      { ...input, cwd: launch.cwd, worktreePath: launch.cwd },
-      supportsSnapshotSequenceState,
-      launch.command,
-    ).pipe(Effect.provideService(TerminalCwdRecovery, TerminalCwdRecovery.defaultValue()));
+    const launchScope = yield* Scope.fork(workerScope);
+    const closeLaunch = Scope.close(launchScope, Exit.void);
+    const returned = yield* Deferred.make<void>();
+    let spawned = false;
+    const launch = options.resolveNativeOmpLaunch(
+      input.nativeOmpThreadId,
+      createTerminalSpawnEnv(
+        baseEnv,
+        null,
+        platform,
+        yield* HostProcess.HomeDirectory,
+        input.threadId,
+      ),
+    );
+    return yield* launch.pipe(
+      Scope.provide(launchScope),
+      Effect.flatMap(({ cwd, command }) =>
+        openLocked({ ...input, cwd, worktreePath: cwd }, supportsSnapshotSequenceState, {
+          ...command,
+          onSpawn: (process) => {
+            spawned = true;
+            // close() starts asynchronous kill escalation. Unlock on actual exit, not close().
+            process.onExit(() => {
+              runFork(closeLaunch.pipe(Effect.ensuring(Deferred.succeed(returned, undefined))));
+            });
+            return Deferred.await(returned);
+          },
+        }),
+      ),
+      Effect.provideService(TerminalCwdRecovery, TerminalCwdRecovery.defaultValue()),
+      Effect.ensuring(Effect.suspend(() => (spawned ? Effect.void : closeLaunch))),
+      Effect.uninterruptible,
+    );
   });
 
   const open: TerminalManager["Service"]["open"] = (input) =>
@@ -4450,4 +4447,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 });
 
 export const layer = (deriveConfigMap: typeof deriveProviderInstanceConfigMap) =>
-  Layer.effect(TerminalManager, make(deriveConfigMap)).pipe(Layer.provide(ProcessRunner.layer));
+  Layer.effect(TerminalManager, make(deriveConfigMap)).pipe(
+    Layer.provide(Layer.merge(ProcessRunner.layer, ThreadCommandExecutor.layer)),
+  );

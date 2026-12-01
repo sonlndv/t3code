@@ -384,6 +384,30 @@ it.effect(
     }).pipe(Effect.provide(layerDatabase)),
 );
 
+it.effect(
+  "refuses a forced project deletion before touching a native OMP thread or its siblings",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:native-omp");
+      const threadId = ThreadId.make("thread:native-omp");
+      const sibling = ThreadId.make("thread:sibling");
+      yield* seedProject(projectId);
+      const events = yield* EventSink.EventSinkV2;
+      yield* events.write({
+        events: [nativeThreadCreated(projectId, sibling), nativeThreadCreated(projectId, threadId)],
+      });
+      (yield* ThreadCommandExecutor.ThreadCommandExecutor).nativeOmpThreads.add(threadId);
+      const service = yield* ProjectService.make;
+      const failure = yield* service
+        .delete({ projectId, commandId: CommandId.make("delete-native-project"), force: true })
+        .pipe(Effect.flip);
+      assert.equal(failure._tag, "ProjectOperationError");
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      assert.isNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
+      assert.isNull((yield* projections.getThreadProjection(sibling)).thread.deletedAt);
+    }).pipe(Effect.provide(layerServices.pipe(Layer.provideMerge(layerDatabase)))),
+);
+
 it.effect("rejects a child deletion command ID already accepted for an unrelated thread", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

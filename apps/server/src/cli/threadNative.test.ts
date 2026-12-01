@@ -37,6 +37,26 @@ it.effect("opens only the active native binding in the archived thread's workspa
     const open = readNativeThread(threadId);
     const refused = open.pipe(Effect.flip);
     assert.include((yield* refused).message, "archive this thread");
+    const handoff = readNativeThread(threadId, "handoff");
+    assert.equal((yield* handoff).sessionFile, sessionFile);
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions
+      (provider_session_id, thread_id, provider, driver, provider_instance_id, status, updated_at, payload_json)
+      VALUES ('idle', ${threadId}, ${instanceId}, 'omp', ${instanceId}, 'ready', 'now', '{}')`;
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET provider_session_id = 'idle' WHERE provider_thread_id = 'current'`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES ('idle', ${threadId})`;
+    assert.equal((yield* handoff).idleSessionId, "idle");
+    assert.include(
+      (yield* readNativeThread(threadId, "released").pipe(Effect.flip)).message,
+      "still using",
+    );
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES ('idle', 'unrelated')`;
+    assert.include((yield* handoff.pipe(Effect.flip)).message, "still using");
+    yield* sql`DELETE FROM orchestration_v2_projection_provider_session_bindings WHERE thread_id = 'unrelated'`;
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_set(payload_json, '$.pendingBackgroundTasks', json('[{}]')) WHERE provider_thread_id = 'not-current'`;
+    assert.include((yield* handoff.pipe(Effect.flip)).message, "still using");
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_remove(payload_json, '$.pendingBackgroundTasks')`;
+    yield* sql`UPDATE orchestration_v2_projection_provider_sessions SET status = 'stopped'`;
+    assert.equal((yield* readNativeThread(threadId, "released")).sessionFile, sessionFile);
     yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = 'now'`;
     assert.deepEqual(yield* open, { cwd: "/work tree", instanceId, projectId, sessionFile });
     yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(payload_json, '$.worktreePath')`;

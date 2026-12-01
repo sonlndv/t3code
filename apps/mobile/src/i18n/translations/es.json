@@ -4695,6 +4695,8 @@
   "7d0aa349995b0bc6": "{count, plural, one {{count} por delante} other {{count} por delante}}",
   "f8cb163ff48bdbd3": "{count, plural, one {{count} por detrás} other {{count} por detrás}}",
   "5c78a8ae7b71af1d": "Terminal",
+  "04c3a90af4ffdbc7": "Abrir OMP",
+  "86f7920d23f2785d": "Sal de OMP para volver al chat.",
   "45320f318da24812": "No hay scripts del proyecto",
   "251d4fc7db62f7a0": "Este proyecto aún no tiene scripts guardados",
   "3cdbe75d7f50b18f": "Iniciar otro shell para este hilo",

@@ -267,6 +267,17 @@ it("routes only enrolled workflow members after the root turn ends", () => {
   );
   assert.isFalse(lateAccepted);
   assert.isFalse(afterLate.ownedThreadIds.has(lateChild));
+  const detached = childCreated(lateChild, earlyChild);
+  if (detached.type !== "app_thread.created") throw new Error("Expected child creation");
+  const owned = { ...detached, ownerRunId: identity.runId };
+  assert.isTrue(RunExecutionService.routeProviderEvent(owned, identity, ended)[0]);
+  assert.isFalse(
+    RunExecutionService.routeProviderEvent(
+      owned,
+      { ...identity, runId: RunId.make("run:later") },
+      live,
+    )[0],
+  );
 
   const memberId = ThreadId.make("thread:late-child:workflow-member");
   assert.isFalse(

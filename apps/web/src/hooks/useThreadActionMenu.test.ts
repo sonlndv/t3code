@@ -1,5 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
+  AuthTerminalOperateScope,
+  NATIVE_OMP_TERMINAL_ID,
   EnvironmentId,
   ThreadId,
   type ContextMenuItem,
@@ -19,6 +21,7 @@ function deferred<T>() {
 
 const state = vi.hoisted(() => ({
   granted: new Set<string>(),
+  terminalGranted: false,
   effects: [] as string[],
   completed: deferred<void>(),
   show: vi.fn<
@@ -44,11 +47,21 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
-    scope === AuthOrchestrationOperateScope && state.granted.has(environmentId),
+    scope === AuthTerminalOperateScope
+      ? state.terminalGranted
+      : scope === AuthOrchestrationOperateScope && state.granted.has(environmentId),
   readEnvironmentScopeDenied: (environmentId: string) => !state.granted.has(environmentId),
 }));
 vi.mock("../state/entities", () => ({
   readEnvironmentServerConfigLoaded: () => true,
+  readEnvironmentServerConfig: () => ({
+    environment: { environmentId: "secondary" },
+    featureFlags: { nativeOmpTerminal: true, nativeOmpHandoff: true },
+    settings: {
+      providerInstances: { omp: { driver: "omp", enabled: true } },
+      projectSettingsOverrides: {},
+    },
+  }),
   readEnvironmentSupportsAutoSettleOptOut: () => true,
   readThreadShell: () => ({
     id: "thread",
@@ -59,14 +72,30 @@ vi.mock("../state/entities", () => ({
     worktreePath: null,
     runtime: null,
     latestRun: null,
+    modelSelection: { instanceId: "omp" },
+    providerInstanceId: "omp",
+    activeProviderThreadId: "provider-thread",
+    archivedAt: null,
+    deletedAt: null,
+    interactionMode: "default",
+    pendingBackgroundTasks: [],
+    source: { lineage: {} },
   }),
   useProjects: () => [{ id: "project", environmentId: "secondary" }],
 }));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
+vi.mock("../state/terminal", () => ({ terminalEnvironment: { open: "terminal-open" } }));
+vi.mock("../rightPanelStore", () => ({
+  useRightPanelStore: {
+    getState: () => ({
+      openTerminal: (ref: typeof target, id: string) => recordEffect(`${ref.threadId}:${id}`),
+    }),
+  },
+}));
 vi.mock("../state/use-atom-command", () => ({
-  useAtomCommand: () => async () => {
-    recordEffect("metadata");
+  useAtomCommand: (command: string) => async () => {
+    recordEffect(command === "terminal-open" ? "terminal-open" : "metadata");
     return AsyncResult.success(undefined);
   },
 }));
@@ -161,12 +190,26 @@ const createMenu = (options: { readonly onFind?: (threadRef: typeof target) => v
 
 beforeEach(() => {
   state.granted = new Set(["primary"]);
+  state.terminalGranted = false;
   state.effects = [];
   state.completed = deferred<void>();
   state.show.mockReset().mockResolvedValue(null);
 });
 
 describe("thread menu permissions", () => {
+  it("opens native OMP on the same thread only with both operate grants", async () => {
+    state.granted.add("secondary");
+    expect(
+      createMenu()
+        .readMenu()
+        ?.items.some((item) => item.id === "open-omp"),
+    ).toBe(false);
+    state.terminalGranted = true;
+    const menu = createMenu().readMenu();
+    expect(menu?.items.some((item) => item.id === "open-omp")).toBe(true);
+    await menu?.run("open-omp");
+    expect(state.effects).toEqual(["terminal-open", `thread:${NATIVE_OMP_TERMINAL_ID}`]);
+  });
   it.each(["rename", "regenerate-title", "delete", "pin", "settle", "archive"] as const)(
     "%s rechecks after the native menu closes",
     async (action) => {

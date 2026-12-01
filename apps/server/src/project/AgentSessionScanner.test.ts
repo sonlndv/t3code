@@ -1651,6 +1651,94 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
+    it.effect(
+      "imports a native OMP parent once without taking Pi sessions or worker journals",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const now = Date.parse("2026-08-24T12:00:00Z");
+          yield* TestClock.setTime(now);
+          const home = yield* makeTempDir("t3code-omp-import-");
+          const cwd = yield* makeTempDir("t3code-omp-project-");
+          const dir = path.join(home, "journals");
+          const environment = [
+            { name: "PI_CODING_AGENT_SESSION_DIR", value: dir, sensitive: false },
+          ];
+          for (const [file, id, isOmp] of [
+            ["parent.jsonl", "parent", true],
+            ["stamped.jsonl", "stamped", true],
+            ["parent/review.jsonl", "worker", true],
+            ["pi.jsonl", "plain-pi", false],
+          ] as const) {
+            yield* writeTranscript({
+              filePath: path.join(dir, file),
+              mtimeMs: now,
+              contents: [
+                ...(isOmp && id !== "stamped"
+                  ? [{ type: "title", v: 1, title: "Release checks", pad: " ".repeat(128) }]
+                  : []),
+                { type: "session", id, cwd },
+                {
+                  type: "message",
+                  id: "a",
+                  parentId: null,
+                  message: { role: "user", content: "Check release" },
+                },
+                {
+                  type: "message",
+                  id: "b",
+                  parentId: "a",
+                  ...(isOmp ? { runtime: { version: "19.4.0" } } : {}),
+                  message: { role: "assistant", content: "Abandoned answer" },
+                },
+                {
+                  type: "message",
+                  id: "c",
+                  ...(isOmp ? { runtime: { version: "19.4.0" } } : {}),
+                  parentId: "a",
+                  message: {
+                    role: "assistant",
+                    provider: "local",
+                    model: "test",
+                    content: [{ type: "text", text: "Ready" }],
+                  },
+                },
+              ]
+                .map((record) => encodeTranscriptRecord(record))
+                .join("\n"),
+            });
+          }
+          const input = {
+            claudeHomePath: path.join(home, "claude"),
+            codexHomePath: path.join(home, "codex"),
+            workspaceRoot: cwd,
+            providerInstances: {
+              [ProviderInstanceId.make("omp-work")]: {
+                driver: ProviderDriverKind.make("omp"),
+                enabled: true,
+                environment,
+              },
+              [ProviderInstanceId.make("pi")]: {
+                driver: ProviderDriverKind.make("pi"),
+                enabled: true,
+                environment,
+              },
+            },
+          };
+          const threads = yield* runRecentThreads(input);
+          expect(threads.map((t) => [t.providerInstanceId, t.providerSessionId]).sort()).toEqual([
+            ["omp-work", "parent"],
+            ["omp-work", "stamped"],
+            ["pi", "plain-pi"],
+          ]);
+          expect(threads.find((t) => t.providerSessionId === "parent")).toMatchObject({
+            model: "local/test",
+            title: "Release checks",
+            messages: [{ text: "Check release" }, { text: "Ready" }],
+          });
+        }),
+    );
+
     it.effect("imports recent Claude, Codex, and Pi sessions for the selected project only", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;

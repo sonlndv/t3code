@@ -713,6 +713,9 @@ export const make = Effect.gen(function* () {
     input: ProjectDeleteInput,
     threadId: ThreadId,
   ) {
+    if (threadCommands.nativeOmpThreads.has(threadId)) {
+      return yield* Effect.fail("Quit native OMP before deleting this thread's project.");
+    }
     yield* legacyImporter.ensureTranscript(threadId);
     const projection = yield* threadProjections.getThreadRecords(threadId, [
       "runs",
@@ -776,6 +779,13 @@ export const make = Effect.gen(function* () {
     );
     if (projectThreads.length > 0 && input.force !== true) {
       return yield* new ProjectNotEmptyError({ projectId });
+    }
+    if (projectThreads.some((thread) => threadCommands.nativeOmpThreads.has(thread.id))) {
+      return yield* new ProjectOperationError({
+        operation: "delete-thread",
+        projectId,
+        cause: "Quit native OMP before deleting this project.",
+      });
     }
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(

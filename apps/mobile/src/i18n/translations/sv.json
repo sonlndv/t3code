@@ -4702,6 +4702,8 @@
   "7d0aa349995b0bc6": "{count, plural, one {{count} före} other {{count} före}}",
   "f8cb163ff48bdbd3": "{count, plural, one {{count} efter} other {{count} efter}}",
   "5c78a8ae7b71af1d": "Terminal",
+  "04c3a90af4ffdbc7": "Öppna OMP",
+  "86f7920d23f2785d": "Avsluta OMP för att återgå till chatten.",
   "45320f318da24812": "Inga projektskript",
   "251d4fc7db62f7a0": "Projektet har inga sparade skript än",
   "3cdbe75d7f50b18f": "Starta ett till skal för den här tråden",

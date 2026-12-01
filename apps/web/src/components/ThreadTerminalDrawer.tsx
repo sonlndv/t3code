@@ -39,6 +39,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+import { useRightPanelStore } from "../rightPanelStore";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import {
@@ -646,10 +647,14 @@ function TerminalSessionViewport({
   const terminalSessionAtom = attachedTerminalSessionAtom(environmentId, {
     threadId,
     terminalId,
-    ...(terminalId !== NATIVE_OMP_TERMINAL_ID ? { cwd } : {}),
-    ...(worktreePath !== undefined ? { worktreePath } : {}),
-    ...(runtimeEnv ? { env: runtimeEnv } : {}),
-    ...(providerInstanceId ? { providerInstanceId } : {}),
+    ...(terminalId === NATIVE_OMP_TERMINAL_ID
+      ? {}
+      : {
+          cwd,
+          ...(worktreePath !== undefined ? { worktreePath } : {}),
+          ...(runtimeEnv ? { env: runtimeEnv } : {}),
+          ...(providerInstanceId ? { providerInstanceId } : {}),
+        }),
   });
   // Attaching starts with the viewport, while the WASM surface is still loading;
   // the surface reads the session itself, so output chunks never re-render here.
@@ -679,7 +684,8 @@ function TerminalSessionViewport({
   const outputCursorRef = useRef<TerminalOutputCursor>(INITIAL_TERMINAL_OUTPUT_CURSOR);
   const synchronizedStatusRef = useRef<TerminalSessionState["status"]>("closed");
   const synchronizeTerminalStatus = useEffectEvent(
-    (terminal: GhosttyTerminalSurface, status: TerminalSessionState["status"], version: number) => {
+    (terminal: GhosttyTerminalSurface, session: TerminalSessionState) => {
+      const { status, version } = session;
       const synchronized = synchronizedStatusRef.current;
       if (version > 0 && status === "running") {
         hasHandledExitRef.current = false;
@@ -692,7 +698,10 @@ function TerminalSessionViewport({
           status === "closed" ? m(msg("Terminal closed")) : m(msg("Process exited")),
         );
         window.setTimeout(() => {
-          if (hasHandledExitRef.current) {
+          if (
+            hasHandledExitRef.current &&
+            (terminalId !== NATIVE_OMP_TERMINAL_ID || status === "closed" || session.exitCode === 0)
+          ) {
             handleSessionExited();
           }
         }, 0);
@@ -805,7 +814,7 @@ function TerminalSessionViewport({
       outputCursorRef.current = initialOutput.cursor;
       if (latestSession.error !== null) writeSystemMessage(terminal, latestSession.error);
       synchronizedStatusRef.current = "closed";
-      synchronizeTerminalStatus(terminal, latestSession.status, latestSession.version);
+      synchronizeTerminalStatus(terminal, latestSession);
       // Read and subscribe in one synchronous step so no output lands between them.
       let previousSession = latestSession;
       let resizeGeneration = writableSessionGeneration(latestSession, hasTerminalWriteAccess());
@@ -821,7 +830,7 @@ function TerminalSessionViewport({
           const previous = previousSession;
           previousSession = session;
           terminal.setSharedGrid(session.grid);
-          synchronizeTerminalStatus(terminal, session.status, session.version);
+          synchronizeTerminalStatus(terminal, session);
           outputCursorRef.current = synchronizeTerminalSession(
             terminal,
             previous,
@@ -2004,7 +2013,12 @@ export default function ThreadTerminalDrawer({
               terminalLabelById={terminalLabelById}
               resolveLaunchLocation={resolveTerminalLaunchLocation}
               onActiveTerminalChange={onActiveTerminalChange}
-              onCloseTerminal={onCloseTerminal}
+              onCloseTerminal={(id, ref) => {
+                if (id === NATIVE_OMP_TERMINAL_ID && isPanel) {
+                  // Dismiss only the surface; another client might already have reopened OMP.
+                  useRightPanelStore.getState().closeTerminal(threadRef, activeTerminalGroupId, id);
+                } else onCloseTerminal(id, ref);
+              }}
               advancedTypography={advancedTypography}
               threadRef={threadRef}
               threadId={threadId}

@@ -707,12 +707,16 @@ it.layer(
       const nativeOmpThreadId = ThreadId.make("thread-1");
       const target = { threadId: nativeOmpThreadId, terminalId: NATIVE_OMP_TERMINAL_ID };
       const input = openInput({ ...target, nativeOmpThreadId, cwd: "/not-the-saved-workspace" });
+      const released = yield* Deferred.make<void>();
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: { T3CODE_TERMINAL_SHELL: "/custom/shell" },
         resolveNativeOmpLaunch: (id) =>
-          Effect.succeed({
-            cwd: process.cwd(),
-            command: { shell: process.execPath, args: ["thread", "native", "--", id] },
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(() => Deferred.succeed(released, undefined));
+            return {
+              cwd: process.cwd(),
+              command: { shell: process.execPath, args: ["thread", "native", "--", id] },
+            };
           }),
       });
       for (const override of [
@@ -750,6 +754,7 @@ it.layer(
       expect(
         (yield* manager.close({ threadId: nativeOmpThreadId }, false).pipe(Effect.flip))._tag,
       ).toBe("NativeOmpTerminalError");
+      expect(yield* Deferred.isDone(released)).toBe(false);
       expect(ptyAdapter.processes[0]!.killed).toBe(false);
       const metadata: string[] = [];
       const stop = yield* manager.subscribeMetadata(
@@ -766,6 +771,7 @@ it.layer(
       ptyAdapter.processes[0]!.emitData("OMP closed");
       ptyAdapter.processes[0]!.emitExit({ exitCode: 0, signal: 0 });
       yield* Deferred.await(exited);
+      yield* Deferred.await(released);
       detach();
       const replay: TerminalAttachStreamEvent[] = [];
       (yield* manager.attachStream({ ...input, restartIfNotRunning: true }, (event) =>

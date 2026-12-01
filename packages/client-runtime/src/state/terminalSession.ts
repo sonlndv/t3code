@@ -40,6 +40,7 @@ export interface TerminalSessionState {
   /** Null when the server predates shared terminal geometry. */
   readonly grid: TerminalGrid | null;
   readonly status: TerminalSessionSnapshot["status"] | "closed";
+  readonly exitCode?: number | null;
   readonly error: string | null;
   readonly hasRunningSubprocess: boolean;
   readonly updatedAt: string | null;
@@ -53,6 +54,7 @@ export interface TerminalBufferState {
   readonly output: TerminalOutputState;
   readonly grid: TerminalGrid | null;
   readonly status: TerminalSessionSnapshot["status"] | "closed";
+  readonly exitCode?: number | null;
   readonly error: string | null;
   readonly updatedAt: string | null;
   readonly version: number;
@@ -128,6 +130,9 @@ function terminalBufferStateFromSnapshot(
     output: resetOutput(current.output, snapshot, maxBufferBytes),
     grid: nextGrid(current.grid, snapshot),
     status: snapshot.status,
+    ...(snapshot.status === "exited"
+      ? { exitCode: snapshot.exitSignal ? null : snapshot.exitCode }
+      : {}),
     error: snapshot.error ?? null,
     updatedAt: snapshot.updatedAt,
     version: current.version + 1,
@@ -162,6 +167,7 @@ export function combineTerminalSessionState(
     output: buffer.output,
     grid: buffer.grid,
     status: buffer.version > 0 ? buffer.status : (summary?.status ?? buffer.status),
+    ...(buffer.exitCode !== undefined ? { exitCode: buffer.exitCode } : {}),
     error: buffer.error,
     hasRunningSubprocess: summary?.hasRunningSubprocess ?? false,
     updatedAt: latestTimestamp(summary?.updatedAt ?? null, buffer.updatedAt),
@@ -215,6 +221,7 @@ export function applyTerminalAttachStreamEvent(
       return {
         ...current,
         status: "exited",
+        exitCode: event.exitSignal ? null : event.exitCode,
         error: null,
         version: current.version + 1,
       };

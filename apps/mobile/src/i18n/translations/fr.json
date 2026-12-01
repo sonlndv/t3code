@@ -4696,6 +4696,8 @@
   "7d0aa349995b0bc6": "{count, plural, one {{count} en avance} other {{count} en avance}}",
   "f8cb163ff48bdbd3": "{count, plural, one {{count} en retard} other {{count} en retard}}",
   "5c78a8ae7b71af1d": "Terminal",
+  "04c3a90af4ffdbc7": "Ouvrir OMP",
+  "86f7920d23f2785d": "Quittez OMP pour revenir à la discussion.",
   "45320f318da24812": "Aucun script de projet",
   "251d4fc7db62f7a0": "Ce projet n’a pas encore de script enregistré",
   "3cdbe75d7f50b18f": "Démarrer un autre shell pour ce fil",

@@ -259,6 +259,8 @@ export interface TerminalSessionOptions {
   readonly canOperate: () => boolean;
   /** The shell ended while attached; the store has already closed it. */
   readonly onExit: () => void;
+  /** Native handoffs return to chat only on a clean quit, leaving failure diagnostics visible. */
+  readonly onNativeOmpQuit?: () => void;
   /** Fires when the shell starts or stops accepting input, and on every restart. */
   readonly onLiveChange?: (live: boolean) => void;
   readonly debugLog?: (message: string, data: Record<string, unknown>) => void;
@@ -395,6 +397,9 @@ export function createTerminalSession(
     const status = result._tag === "Failure" ? "error" : buffer.status;
     if (status !== lastStatus) {
       lastStatus = status;
+      if (terminalId === NATIVE_OMP_TERMINAL_ID && status === "exited" && buffer.exitCode === 0) {
+        options.onNativeOmpQuit?.();
+      }
       options.debugLog?.("session:status", {
         terminalId,
         status,

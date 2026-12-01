@@ -104,7 +104,9 @@ const PI_MODEL_SELECTION = { instanceId: ProviderInstanceId.make("pi"), model: "
 
 // Pi threads are owned by their session file path, not the session UUID.
 const nativeId = ({ source }: ReturnType<typeof candidate>) =>
-  source.provider === "pi" ? source.filePath : source.providerSessionId;
+  source.provider === "pi" || source.provider === "omp"
+    ? source.filePath
+    : source.providerSessionId;
 
 function importId(source: ReturnType<typeof candidate>) {
   return ThreadId.make(
@@ -283,6 +285,23 @@ const makeImporter = Effect.fn(function* (
     published,
   };
 });
+
+it.effect(
+  "resumes an imported OMP chat from its journal without duplicating a T3-owned journal",
+  () =>
+    Effect.gen(function* () {
+      const model = { instanceId: ProviderInstanceId.make("omp"), model: "default" };
+      const owned = candidate(model, "owned", "omp");
+      const fresh = candidate(model, "fresh", "omp");
+      yield* seedOwner(owned);
+      const importer = yield* makeImporter([owned, fresh]);
+      expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const records = yield* projections.getThreadRecords(importId(fresh), ["providerThreads"]);
+      expect(records.providerThreads[0]?.nativeThreadRef?.nativeId).toBe(fresh.source.filePath);
+      expect(yield* Effect.option(projections.getThread(importId(owned)))).toEqual(Option.none());
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
 
 it.effect(
   "ignores owned sessions, including archived and deleted threads, but imports other instances and unowned sessions",

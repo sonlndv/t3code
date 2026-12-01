@@ -87,6 +87,7 @@ import { isPiThinkingLevel, PI_STANDARD_SERVICE_TIER } from "./modelCapabilities
 import { PI_FLAVOR, type PiFlavor } from "./flavor.ts";
 import { ompAsk, ompForm, type OmpDialog } from "./ompDialog.ts";
 import { forkOmpWorkerSession, ompWorkerSessionId } from "./ompWorkerSession.ts";
+import { openOmpWorkerProjection, type OmpWorkerProjection } from "./ompWorkerProjection.ts";
 import { prepareOmpResume } from "./ompResume.ts";
 import {
   ompWorkerCard,
@@ -214,6 +215,7 @@ const PiProviderCapabilitiesV2 = {
 const OmpProviderCapabilitiesV2 = {
   ...PiProviderCapabilitiesV2,
   runtimePolicy: { enforcement: "native" },
+  subagents: { ...PiProviderCapabilitiesV2.subagents, exposesSubagentThreadIds: true },
   threads: {
     ...PiProviderCapabilitiesV2.threads,
     canForkThread: false,
@@ -414,6 +416,14 @@ interface ActivePiTurn {
   /** Steers Pi queued in send order; it reads them at a step boundary, after running tools return. */
   readonly unreadSteers: Array<MessageId>;
   openOmpTools?: Map<string, PiRpcRecord>;
+  ompChildren?: Map<
+    string,
+    {
+      view?: OmpWorkerProjection;
+      parent: OmpWorkerProjection | undefined;
+      ordinal: number;
+    }
+  >;
   stopTreeRefs?: PiTurnTreeRefs | null;
   /** The provider/model Pi reported on its latest assistant message. */
   reportedModel?: string;
@@ -1665,37 +1675,45 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         if (!isOmp && toolName === "subagent") {
           yield* emitSubagentTasks(turn, toolCallId, resultRecord, completed);
         } else if (isOmp && toolName === "task" && completed) {
-          const results = recordField(details, "results");
-          if (Array.isArray(results)) {
-            for (const result of results) {
-              const worker = ompWorkerToolResult(result);
-              if (worker === undefined) continue;
-              const tracked = ompWorkers.get(worker.id);
-              if (tracked?.turn === turn && tracked.toolCallId === toolCallId) {
-                yield* finishOmpWorker(worker.id, worker.card);
-              } else {
-                yield* emitSubagent(turn, toolCallId, worker.id, worker.card);
-              }
+          yield* observeOmpTaskResult(turn, toolCallId, details);
+        }
+      });
+
+      const observeOmpTaskResult = Effect.fnUntraced(function* (
+        turn: ActivePiTurn,
+        toolCallId: string,
+        details: unknown,
+        parentId?: string,
+      ) {
+        const results = recordField(details, "results");
+        if (Array.isArray(results)) {
+          for (const result of results) {
+            const worker = ompWorkerToolResult(result);
+            if (worker === undefined) continue;
+            if (ompParentId(worker.id) !== parentId) continue;
+            const tracked = ompWorkers.get(worker.id);
+            if (tracked?.turn === turn && tracked.toolCallId === toolCallId) {
+              yield* finishOmpWorker(worker.id, worker.card);
+            } else {
+              yield* emitSubagent(turn, toolCallId, worker.id, worker.card);
             }
           }
-          // A detached batch can return before a queued worker's lifecycle starts.
-          const progress = recordField(details, "progress");
-          if (recordField(details, "async") !== undefined && Array.isArray(progress)) {
-            for (const row of progress) {
-              const id = recordString(row, "id");
-              const role = recordString(row, "agent");
-              const status = ompWorkerStatus(recordField(row, "status"));
-              if (!id || !role || (status !== "pending" && status !== "running")) continue;
-              if (
-                ompWorkers.has(id) ||
-                turn.toolStartedAt.has(subagentItemId(turn, toolCallId, id))
-              )
-                continue;
-              yield* startOmpWorker(turn, toolCallId, id, {
-                ...ompWorkerCard(id, role, row),
-                status,
-              });
-            }
+        }
+        // A detached batch can return before a queued worker's lifecycle starts.
+        const progress = recordField(details, "progress");
+        if (recordField(details, "async") !== undefined && Array.isArray(progress)) {
+          for (const row of progress) {
+            const id = recordString(row, "id");
+            const role = recordString(row, "agent");
+            const status = ompWorkerStatus(recordField(row, "status"));
+            if (!id || !role || (status !== "pending" && status !== "running")) continue;
+            if (ompParentId(id) !== parentId) continue;
+            if (ompWorkers.has(id) || turn.toolStartedAt.has(subagentItemId(turn, toolCallId, id)))
+              continue;
+            yield* startOmpWorker(turn, toolCallId, id, {
+              ...ompWorkerCard(id, role, row),
+              status,
+            });
           }
         }
       });
@@ -1757,49 +1775,112 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
 
       const subagentItemId = (turn: ActivePiTurn, toolCallId: string, key: string) =>
         `${isOmp ? `${turn.providerTurn.id}:` : ""}${toolCallId}:subagent:${key}`;
+      // OMP reserves the dot for nesting. Individual agent names cannot contain it.
+      const ompParentId = (id: string) => {
+        const dot = id.lastIndexOf(".");
+        return dot < 0 ? undefined : id.slice(0, dot);
+      };
 
       const emitSubagent = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         toolCallId: string,
         taskKey: string,
         task: SubagentCard,
+        opened = false,
       ) {
         const emittedAt = yield* DateTime.now;
-        const parentNodeId = idAllocator.derive.nodeFromProviderItem({
-          driver,
-          nativeItemId: toolCallId,
-        });
+        const parentId = isOmp ? ompParentId(taskKey) : undefined;
         const nativeTaskId = subagentItemId(turn, toolCallId, taskKey);
         const subagentId = idAllocator.derive.nodeFromProviderItem({
           driver,
           nativeItemId: nativeTaskId,
         });
+        let child = turn.ompChildren?.get(nativeTaskId);
+        const trackedParent = parentId ? ompWorkers.get(parentId) : undefined;
+        const parent =
+          child?.parent ??
+          (parentId && trackedParent
+            ? trackedParent.turn.ompChildren?.get(
+                subagentItemId(trackedParent.turn, trackedParent.toolCallId, parentId),
+              )?.view
+            : undefined);
+        if (parentId !== undefined && !parent) return;
+        const parentTool = parent?.toolIdentity(toolCallId) ?? { driver, nativeItemId: toolCallId };
+        const parentNodeId = toolCallId
+          ? idAllocator.derive.nodeFromProviderItem(parentTool)
+          : (parent?.rootNodeId ?? turn.turnInput.rootNodeId);
+        if (isOmp && !child) {
+          child = { parent, ordinal: parent?.nextOrdinal() ?? itemOrdinal(turn, nativeTaskId) };
+          (turn.ompChildren ??= new Map()).set(nativeTaskId, child);
+        }
+        if (opened && child && !child.view) {
+          child.view = yield* openOmpWorkerProjection({
+            derive: idAllocator.derive,
+            emit,
+            owner: turn.turnInput,
+            parent: parent?.thread ?? turn.turnInput.appThread,
+            subagentId,
+            id: taskKey,
+            title: task.agent,
+            text: contentText,
+            output: piToolOutput,
+          });
+        }
+        const childThreadId = child?.view?.thread.id ?? null;
+        const threadId = parent?.thread.id ?? turn.turnInput.threadId;
+        const runId = parent ? null : turn.turnInput.runId;
+        const providerThreadId = parent ? null : turn.turnInput.providerThread.id;
         const startedAt = turn.toolStartedAt.get(nativeTaskId) ?? emittedAt;
         turn.toolStartedAt.set(nativeTaskId, startedAt);
         const finished =
           task.status !== "running" && task.status !== "pending" && task.status !== "waiting";
         const progress = task.progress === undefined ? {} : { progress: task.progress };
-        const parentFile = threadState?.providerThread.nativeThreadRef?.nativeId;
+        const parentFile =
+          turn.providerTurn.nativeThreadRef?.nativeId ??
+          turn.turnInput.providerThread.nativeThreadRef?.nativeId;
         const nativeWorkerSessionId =
-          isOmp && task.status === "completed" && parentFile
+          isOmp && !parent && task.status === "completed" && parentFile
             ? yield* Effect.promise(() =>
                 ompWorkerSessionId(path, parentFile, taskKey, cwd).catch(() => undefined),
               )
             : undefined;
+        if (finished && child?.view) yield* child.view.settle(task.status, emittedAt);
+        if (isOmp)
+          yield* emit({
+            type: "node.updated",
+            driver,
+            node: {
+              id: subagentId,
+              threadId,
+              runId,
+              parentNodeId,
+              rootNodeId: parent?.rootNodeId ?? turn.turnInput.rootNodeId,
+              kind: "subagent",
+              status: task.status,
+              countsForRun: false,
+              providerThreadId,
+              providerTurnId: parent ? null : turn.providerTurn.id,
+              nativeItemRef: providerRef(taskKey),
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt,
+              completedAt: finished ? emittedAt : null,
+            },
+          });
         yield* emit({
           type: "subagent.updated",
           driver,
           subagent: {
             id: subagentId,
-            threadId: turn.turnInput.threadId,
-            runId: turn.turnInput.runId,
+            threadId,
+            runId,
             parentNodeId,
             origin: "provider_native",
             createdBy: "agent",
             driver,
             providerInstanceId: options.instanceId,
-            providerThreadId: turn.turnInput.providerThread.id,
-            childThreadId: null,
+            providerThreadId,
+            childThreadId,
             nativeTaskRef: providerRef(isOmp ? taskKey : nativeTaskId),
             ...(nativeWorkerSessionId === undefined ? {} : { nativeWorkerSessionId }),
             prompt: task.task,
@@ -1818,6 +1899,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           driver,
           turnItem: {
             ...baseItemFields(turn, nativeTaskId, startedAt, emittedAt),
+            ...(parent
+              ? {
+                  threadId,
+                  runId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  parentItemId: toolCallId
+                    ? idAllocator.derive.turnItemFromProviderItem(parentTool)
+                    : null,
+                  ordinal: child?.ordinal ?? itemOrdinal(turn, nativeTaskId),
+                }
+              : {}),
             status: task.status,
             title: task.agent,
             completedAt: finished ? emittedAt : null,
@@ -1826,7 +1919,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             origin: "provider_native",
             driver,
             providerInstanceId: options.instanceId,
-            childThreadId: null,
+            childThreadId,
             prompt: task.task,
             ...progress,
             result: task.result,
@@ -1853,7 +1946,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             providerTurnId: turn.providerTurn.id,
             pending: true,
           });
-        yield* emitSubagent(turn, toolCallId, id, card);
+        yield* emitSubagent(turn, toolCallId, id, card, card.status === "running");
       });
       const finishOmpWorker = Effect.fnUntraced(function* (id: string, card: SubagentCard) {
         const worker = ompWorkers.get(id);
@@ -1868,14 +1961,72 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             pending: false,
           });
       });
+      // A queued spawn can fail before OMP opens the session. Only the task job settles.
+      const observeOmpQueuedJobs = Effect.fnUntraced(function* (
+        message: unknown,
+        parentId?: string,
+      ) {
+        if (
+          recordField(message, "role") !== "custom" ||
+          recordField(message, "customType") !== "async-result"
+        )
+          return;
+        const jobs = recordField(recordField(message, "details"), "jobs");
+        if (!Array.isArray(jobs)) return;
+        for (const job of jobs) {
+          if (recordField(job, "type") !== "task") continue;
+          const id = recordString(job, "agentId");
+          if (!id || ompParentId(id) !== parentId) continue;
+          const worker = ompWorkers.get(id);
+          const status = recordField(job, "status");
+          if (worker?.card.status === "pending" && (status === "cancelled" || status === "failed"))
+            yield* finishOmpWorker(id, {
+              ...worker.card,
+              status: status === "cancelled" ? "interrupted" : "failed",
+            });
+        }
+      });
       const observeOmpWorker = Effect.fnUntraced(function* (event: PiRpcRecord) {
         const payload = event["payload"];
+        if (event["type"] === "subagent_event") {
+          const id = recordString(payload, "id");
+          const worker = id ? ompWorkers.get(id) : undefined;
+          if (!id || !worker) {
+            if (pendingWake !== null) pendingWake.events.push(event);
+            return;
+          }
+          const native = recordField(payload, "event");
+          const child = worker.turn.ompChildren?.get(
+            subagentItemId(worker.turn, worker.toolCallId, id),
+          );
+          if (!child?.view) return;
+          yield* child.view.observe(native);
+          if (recordField(native, "type") === "message_end") {
+            yield* observeOmpQueuedJobs(recordField(native, "message"), id);
+          }
+          if (
+            recordField(native, "type") === "tool_execution_end" &&
+            recordField(native, "toolName") === "task"
+          ) {
+            const call = recordString(native, "toolCallId");
+            if (call)
+              yield* observeOmpTaskResult(
+                worker.turn,
+                call,
+                recordField(recordField(native, "result"), "details"),
+                id,
+              );
+          }
+          return;
+        }
         const isProgress = event["type"] === "subagent_progress";
         const snapshot = isProgress ? recordField(payload, "progress") : payload;
         const id = recordString(snapshot, "id");
         if (!id) return;
         const worker = ompWorkers.get(id);
-        if (worker === undefined && pendingWake !== null) {
+        const parentId = ompParentId(id);
+        const parent = parentId ? ompWorkers.get(parentId) : undefined;
+        if (worker === undefined && !parent && pendingWake !== null) {
           pendingWake.events.push(event);
           return;
         }
@@ -1886,12 +2037,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         if (!isProgress && recordField(payload, "status") === "started") {
           const role = recordString(payload, "agent");
           if (worker === undefined) {
-            const current = threadState?.activeTurn;
-            if (!current || !call || !role) return;
-            yield* startOmpWorker(current, call, id, ompWorkerCard(id, role, payload));
+            const current = parentId ? parent?.turn : threadState?.activeTurn;
+            if (!current || !role) return;
+            yield* startOmpWorker(current, call ?? "", id, ompWorkerCard(id, role, payload));
           } else if (worker.card.status === "pending") {
             worker.card = { ...worker.card, status: "running" };
-            yield* emitSubagent(worker.turn, worker.toolCallId, id, worker.card);
+            yield* emitSubagent(worker.turn, worker.toolCallId, id, worker.card, true);
           }
           return;
         }
@@ -1920,7 +2071,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           progress !== worker.card.progress
         ) {
           worker.card = { ...worker.card, task, model, status, progress };
-          yield* emitSubagent(worker.turn, worker.toolCallId, id, worker.card);
+          yield* emitSubagent(
+            worker.turn,
+            worker.toolCallId,
+            id,
+            worker.card,
+            status === "running",
+          );
         }
       });
 
@@ -2623,38 +2780,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         if (
           isOmp &&
-          (event["type"] === "subagent_progress" || event["type"] === "subagent_lifecycle")
+          (event["type"] === "subagent_progress" ||
+            event["type"] === "subagent_lifecycle" ||
+            event["type"] === "subagent_event")
         ) {
           yield* observeOmpWorker(event);
           return;
         }
-        // A queued spawn can fail before OMP opens its agent session. Only the task job settles.
-        if (isOmp && event["type"] === "message_end" && ompWorkers.size > 0) {
-          const message = event["message"];
-          if (
-            recordField(message, "role") === "custom" &&
-            recordField(message, "customType") === "async-result"
-          ) {
-            const jobs = recordField(recordField(message, "details"), "jobs");
-            if (Array.isArray(jobs))
-              for (const job of jobs) {
-                if (recordField(job, "type") !== "task") continue;
-                const id = recordString(job, "agentId");
-                const worker = id === undefined ? undefined : ompWorkers.get(id);
-                const status = recordField(job, "status");
-                if (
-                  id !== undefined &&
-                  worker?.card.status === "pending" &&
-                  (status === "cancelled" || status === "failed")
-                ) {
-                  yield* finishOmpWorker(id, {
-                    ...worker.card,
-                    status: status === "cancelled" ? "interrupted" : "failed",
-                  });
-                }
-              }
-          }
-        }
+        if (isOmp && event["type"] === "message_end" && ompWorkers.size > 0)
+          yield* observeOmpQueuedJobs(event["message"]);
         // Model hooks can show dialogs before turn ownership; keep requests session-scoped and buffer output.
         const interactiveUiRequest =
           event["type"] === "extension_ui_request" &&
@@ -3650,10 +3784,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             const subscription = yield* request({
               type: "set_subagent_subscription",
-              level: "progress",
+              level: "events",
             });
-            if (recordField(subscription, "level") !== "progress")
-              return yield* protocolError("OMP did not enable native subagent progress.");
+            if (recordField(subscription, "level") !== "events")
+              return yield* protocolError("OMP did not enable native subagent events.");
             // Older binaries fall back to individual select/editor requests.
             yield* request({ type: "set_ask_dialog", enabled: true }).pipe(Effect.ignore);
             ompBackgroundWork = recordField(stateData, "hasPendingAsyncWork") === true;

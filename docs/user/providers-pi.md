@@ -12,22 +12,20 @@ When OMP asks a question, answer it in the chat composer. For forms with several
 fields, review each answer and submit them together. OMP receives the answers in
 the same turn.
 
-To follow up with a worker, expand the subagents in the parent chat and choose
-**Continue in chat** beside a completed worker. The new chat starts with the
-worker's task and result. OMP uses a separate copy of that worker's conversation
-for follow-ups. Choosing the action again opens the same chat. The action is
-available for workers whose native session T3 identified when they finished.
+Select the **subagents** count above the web or desktop composer to see the workers in this thread. Open a worker to read its task, follow its activity, and inspect workers it delegates to. On mobile, tap a worker in the conversation or open the agents list. The worker stays under OMP's control while you watch.
+
+To send a follow-up to a completed worker, choose **Continue in chat** on its timeline row. This opens a separate, writable copy of the worker's conversation. Choosing it again opens the same copy. The action is available when T3 can verify the worker's saved journal.
 
 To try a different approach, rewind to before an earlier message and send a
 replacement. Choose the conversation-only action to keep the files on disk.
 
 ### Use OMP's own interface in the same conversation
 
-1. Finish the current turn and background work, then archive the thread. Archiving closes its T3 terminals.
-2. In **Settings → Archive**, choose **Open OMP**. Use `/model`, extension menus, and keyboard shortcuts as you would in a terminal. On the server machine, `t3 thread native <thread-id>` opens the same interface.
-3. Quit OMP, then unarchive the thread to continue in chat.
+1. Wait for the turn and background work to finish.
+2. In the thread's actions, choose **Open OMP**. Use `/model`, extension menus, and keyboard shortcuts in OMP's own terminal interface.
+3. Quit OMP to return to chat. Your terminal prompts and replies appear in the same thread. Commands, tool output, and terminal-only screens stay in native history. Switching conversations inside OMP doesn't redirect the T3 thread.
 
-Both interfaces use the same saved OMP conversation. Terminal-only turns stay in native history. Starting another session inside OMP does not redirect the T3 thread.
+Chat cannot send another turn while the terminal owns the conversation. You do not need to archive the thread. For an archived thread, **Settings → Archive → Open OMP** and the server-side `t3 thread native <thread-id>` command are still available.
 
 Native OMP uses its own permissions. Use T3 chat for managed environments, restricted linked threads, plan mode, or instances that rely on secrets stored by T3.
 

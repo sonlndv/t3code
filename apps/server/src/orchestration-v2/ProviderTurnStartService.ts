@@ -16,6 +16,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isDeliveredProviderTurn,
+  isProviderNativeSubagentThread,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -621,6 +622,13 @@ export const layer: Layer.Layer<
         return;
       }
       captureStartingRun(run);
+      if (isProviderNativeSubagentThread(projection.thread)) {
+        return yield* new ProviderTurnStartError({
+          runId,
+          cause:
+            "Provider-owned subagent threads are read-only. Start the turn on the parent thread.",
+        });
+      }
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
       const providerThread = projection.providerThreads.find(
@@ -1119,15 +1127,13 @@ export const layer: Layer.Layer<
         run,
         providerThread,
       );
+      // If the provider can't confirm it kept the turn, resend rather than lose the request.
       if (
         cutTurn !== undefined &&
         session.nativeTurnKept !== undefined &&
-        !(yield* (
-          session
-            .nativeTurnKept({ providerThread, nativeTurnId: cutTurn.nativeTurnId })
-            // As when the turn ends: an unknown answer resends the request rather than losing it.
-            .pipe(Effect.orElseSucceed(() => false))
-        ))
+        !(yield* session
+          .nativeTurnKept({ providerThread, nativeTurnId: cutTurn.nativeTurnId })
+          .pipe(Effect.orElseSucceed(() => false)))
       ) {
         // Settle it as a Stop would: mark the request dropped and take back its inline context, so
         // this turn resends both. Starting again reads the settled state.

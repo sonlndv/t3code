@@ -1490,6 +1490,32 @@ function makeLocalCommandHarness(input: {
   };
 }
 
+effectIt.effect(
+  "rejects a direct provider turn start on a native child without opening a session",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Start another actor" });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          creationSource: "provider",
+          lineage: {
+            parentThreadId: ThreadId.make("parent"),
+            rootThreadId: ThreadId.make("parent"),
+            relationshipToParent: "subagent",
+          },
+          activeProviderThreadId: null,
+        },
+      });
+      const error = yield* Effect.flip(harness.start);
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.startTurn).not.toHaveBeenCalled();
+    }),
+);
+
 function layerStartEffectWorker(
   harness: ReturnType<typeof makeLocalCommandHarness>,
   control: Partial<ProviderTurnControlService.ProviderTurnControlServiceV2["Service"]> = {},

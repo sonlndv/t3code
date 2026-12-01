@@ -16,7 +16,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { PiSettings } from "../settings.ts";
 import { PI_ARGUMENTS_WITH_VALUES, resolvePiLaunchArgs } from "./mcpInjection.ts";
-import { PI_FLAVOR, type PiFlavor } from "./flavor.ts";
+import { OMP_FLAVOR, PI_FLAVOR, type PiFlavor } from "./flavor.ts";
 
 const PiScanState = Schema.Struct({
   sessionId: Schema.mutableKey(Schema.String),
@@ -152,6 +152,55 @@ function makePiUsageFormat(flavor: PiFlavor): TranscriptUsageFormat<typeof PiSca
 
 export const piUsageFormat = makePiUsageFormat(PI_FLAVOR);
 
+/** Only absolute overrides have one discoverable location across workspaces. */
+export const ompSessionDirectories = Effect.fn("Omp.sessionDirectories")(function* (
+  environment: NodeJS.ProcessEnv,
+  launchArgs: string,
+  includeDefaultProfile = false,
+) {
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const platform = yield* HostProcess.Platform;
+  const home = piHome(environment, yield* HostProcess.HomeDirectory, platform);
+  const parsed = resolvePiLaunchArgs(launchArgs, OMP_FLAVOR);
+  if (!parsed.ok && !includeDefaultProfile) return [];
+  const args = parsed.ok ? parsed.args : [];
+  const launchDir = ompLaunchArg(args, "--session-dir");
+  const defaultProfile = environment.OMP_PROFILE ?? environment.PI_PROFILE;
+  const profile = ompLaunchArg(args, "--profile") ?? defaultProfile;
+  const dirs = new Set<string>();
+  if (launchDir && path.isAbsolute(launchDir)) dirs.add(path.resolve(launchDir));
+  const sessionOverride = environment.PI_CODING_AGENT_SESSION_DIR;
+  if (sessionOverride) {
+    if (path.isAbsolute(sessionOverride)) dirs.add(path.resolve(sessionOverride));
+    return [...dirs];
+  }
+  for (const entry of new Set(includeDefaultProfile ? [defaultProfile, profile] : [profile])) {
+    const name = entry?.trim();
+    const named = !!name && name !== "default";
+    if (named && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) continue;
+    const segments = named ? ["profiles", name] : [];
+    const defaultDir = path.join(home, environment.PI_CONFIG_DIR || ".omp", ...segments, "agent");
+    const override = named ? undefined : environment.PI_CODING_AGENT_DIR;
+    if (override && !path.isAbsolute(override)) continue;
+    const agentDir = override ? path.resolve(override) : defaultDir;
+    // OMP uses XDG only after migration creates the profile's directory there.
+    if (
+      agentDir === defaultDir &&
+      environment.XDG_DATA_HOME &&
+      (platform === "linux" || platform === "darwin")
+    ) {
+      const xdgDir = path.join(environment.XDG_DATA_HOME, "omp", ...segments);
+      if (yield* fs.exists(xdgDir).pipe(Effect.orElseSucceed(() => false))) {
+        dirs.add(path.join(xdgDir, "sessions"));
+        continue;
+      }
+    }
+    dirs.add(path.join(agentDir, "sessions"));
+  }
+  return [...dirs];
+});
+
 export function makePiUsageReader(
   flavor: PiFlavor,
 ): ProviderUsageReader<PiSettings, Path.Path | FileSystem.FileSystem> {
@@ -165,65 +214,19 @@ export function makePiUsageReader(
       config,
       environment,
     }) {
+      if (flavor.binaryName === "omp") {
+        const dirs = yield* ompSessionDirectories(environment, config?.launchArgs ?? "", true);
+        return dirs.map((dir) => ({ dir }));
+      }
       const path = yield* Path.Path;
       const home = yield* HostProcess.HomeDirectory;
       const platform = yield* HostProcess.Platform;
       const launchHome = piHome(environment, home, platform);
       const resolved = resolvePiLaunchArgs(config?.launchArgs ?? "", flavor);
       const args = resolved.ok ? resolved.args : [];
-      const isOmp = flavor.binaryName === "omp";
-      const sessionDirArg = isOmp ? ompLaunchArg(args, "--session-dir") : piLaunchSessionDir(args);
+      const sessionDirArg = piLaunchSessionDir(args);
       const launchDir =
-        sessionDirArg === undefined || isOmp
-          ? sessionDirArg
-          : expandHomePath(sessionDirArg, launchHome);
-      if (isOmp) {
-        const defaultProfile = environment.OMP_PROFILE ?? environment.PI_PROFILE;
-        const launchProfile = ompLaunchArg(args, "--profile");
-        const profiles =
-          launchProfile === undefined || launchProfile === defaultProfile
-            ? [defaultProfile]
-            : [defaultProfile, launchProfile];
-        const dirs = new Set<string>();
-        if (launchDir && path.isAbsolute(launchDir)) dirs.add(path.resolve(launchDir));
-        // Relative OMP overrides resolve against each session's cwd, not the T3 server's.
-        const sessionOverride = environment.PI_CODING_AGENT_SESSION_DIR;
-        if (sessionOverride) {
-          if (path.isAbsolute(sessionOverride)) dirs.add(path.resolve(sessionOverride));
-          return [...dirs].map((dir) => ({ dir }));
-        }
-        for (const profile of profiles) {
-          const name = profile?.trim();
-          const named = name !== undefined && name !== "" && name !== "default";
-          if (named && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) continue;
-          const profileSegments = named ? ["profiles", name] : [];
-          const defaultDir = path.join(
-            launchHome,
-            environment.PI_CONFIG_DIR || flavor.defaultAgentDirSegments[0],
-            ...profileSegments,
-            "agent",
-          );
-          const override = named ? undefined : environment.PI_CODING_AGENT_DIR;
-          if (override && !path.isAbsolute(override)) continue;
-          const agentDir = override ? path.resolve(override) : defaultDir;
-          const xdgRoot = environment.XDG_DATA_HOME;
-          if (
-            agentDir === defaultDir &&
-            xdgRoot &&
-            (platform === "linux" || platform === "darwin")
-          ) {
-            // OMP uses XDG only after migration creates the profile's directory there.
-            const xdgDir = path.join(xdgRoot, "omp", ...profileSegments);
-            const fs = yield* FileSystem.FileSystem;
-            if (yield* fs.exists(xdgDir).pipe(Effect.orElseSucceed(() => false))) {
-              dirs.add(path.join(xdgDir, "sessions"));
-              continue;
-            }
-          }
-          dirs.add(path.join(agentDir, "sessions"));
-        }
-        return [...dirs].map((dir) => ({ dir }));
-      }
+        sessionDirArg === undefined ? undefined : expandHomePath(sessionDirArg, launchHome);
       // --session-dir moves only T3-launched sessions; terminal sessions stay in Pi's own directory.
       return [
         ...(launchDir !== undefined && path.isAbsolute(launchDir)

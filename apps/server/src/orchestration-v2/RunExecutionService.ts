@@ -447,9 +447,11 @@ export function routeProviderEvent(
         event.appThread.lineage.relationshipToParent === "subagent" &&
         event.appThread.lineage.parentThreadId !== null &&
         ownsThread(event.appThread.lineage.parentThreadId) &&
-        (!state.rootTurnEnded ||
-          state.workflowMemberParents.get(event.appThread.id) ===
-            event.appThread.lineage.parentThreadId);
+        (event.ownerRunId !== undefined
+          ? ownsRun(event.ownerRunId)
+          : !state.rootTurnEnded ||
+            state.workflowMemberParents.get(event.appThread.id) ===
+              event.appThread.lineage.parentThreadId);
       if (!isOwnedSubagent) {
         return [false, state];
       }

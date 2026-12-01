@@ -1484,7 +1484,6 @@ export const layerWsRpc = (
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
       const threadSearch = yield* ThreadSearch.ThreadSearch;
 
-      const providerSessionsV2 = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const mcpAppRequests = yield* McpAppRequests.McpAppRequests;
       const mcpSignIn = yield* McpSignIn.McpSignIn;
       const analytics = yield* AnalyticsService.AnalyticsService;
@@ -1972,6 +1971,7 @@ export const layerWsRpc = (
           secretRequestReferences: true,
           featureFlags: {
             nativeOmpTerminal: serverSettings.managedPolicy === undefined,
+            nativeOmpHandoff: serverSettings.managedPolicy === undefined,
             secretProviders: featureFlags.secretProviders,
             tanstackSource: featureFlags.tanstackSource,
           },
@@ -2730,7 +2730,9 @@ export const layerWsRpc = (
                   cause: "No provider session has run in this thread yet.",
                 });
               }
-              const runtime = Option.getOrNull(yield* providerSessionsV2.get(providerSessionId));
+              const runtime = Option.getOrNull(
+                yield* providerSessionManager.get(providerSessionId),
+              );
               if (runtime === null) {
                 return yield* new ProviderUploadFeedbackError({
                   threadId: input.threadId,
@@ -3459,7 +3461,13 @@ export const layerWsRpc = (
             Effect.flatMap((launch) =>
               terminalManager
                 .open(launch.input)
-                .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
+                .pipe(
+                  Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover),
+                  Effect.provideService(
+                    ProviderSessionManager.ProviderSessionManagerV2,
+                    providerSessionManager,
+                  ),
+                ),
             ),
           ),
         [WS_METHODS.terminalAttach]: (input, metadata) =>
@@ -3468,7 +3476,13 @@ export const layerWsRpc = (
               Effect.map((launch) =>
                 terminalManager
                   .attachOutputStream(launch.input, terminalViewerId(metadata))
-                  .pipe(Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
+                  .pipe(
+                    Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover),
+                    Stream.provideService(
+                      ProviderSessionManager.ProviderSessionManagerV2,
+                      providerSessionManager,
+                    ),
+                  ),
               ),
             ),
           ),

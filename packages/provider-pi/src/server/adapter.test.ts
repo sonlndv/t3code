@@ -907,6 +907,7 @@ describe("OMP native RPC", () => {
         modelSelection: ompTestSelection,
         runtimePolicy,
       });
+      assert.equal((yield* fake.takeRequest("set_subagent_subscription"))["level"], "events");
       yield* startTurn(runtime, thread, "default", [], "Start two workers", ompTestSelection);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({ type: "agent_start" });
@@ -947,12 +948,102 @@ describe("OMP native RPC", () => {
       assert.equal(running.subagent.nativeTaskRef?.nativeId, "Alpha");
       assert.equal(running.subagent.prompt, "Report Alpha");
       assert.equal(running.subagent.model, "fixture/worker");
+      assert.isNotNull(running.subagent.childThreadId);
+      const raw = (id: string, event: Record<string, unknown>) =>
+        fake.emit({ type: "subagent_event", payload: { id, event } });
+      yield* raw("Alpha", {
+        type: "message_end",
+        message: { role: "user", content: "The native prompt." },
+      });
+      const prompt = yield* takeEvent((event) => event.type === "message.updated");
+      if (prompt.type !== "message.updated") throw new Error("Missing child prompt");
+      assert.equal(prompt.message.threadId, running.subagent.childThreadId);
+      assert.equal(prompt.message.text, "The native prompt.");
       fake.queueState({ isSettled: true, hasPendingAsyncWork: true });
       yield* fake.emit({ type: "session_settled" });
       yield* takeEvent((event) => event.type === "turn.terminal");
       yield* startTurn(runtime, thread, "default", [], "New parent turn", ompTestSelection, 2);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({ type: "agent_start" });
+      yield* raw("Alpha", {
+        type: "tool_execution_start",
+        toolCallId: "nested-call",
+        toolName: "task",
+        args: { name: "Leaf" },
+      });
+      const launch = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool",
+      );
+      if (launch.type !== "turn_item.updated") throw new Error("Missing nested launch");
+      assert.equal(launch.turnItem.threadId, running.subagent.childThreadId);
+      yield* fake.emit({
+        type: "subagent_lifecycle",
+        payload: { ...payload("Alpha.Leaf"), parentToolCallId: "nested-call", status: "started" },
+      });
+      const leaf = yield* takeEvent((event) => event.type === "app_thread.created");
+      if (leaf.type !== "app_thread.created") throw new Error("Missing native child");
+      assert.equal(leaf.appThread.lineage.parentThreadId, running.subagent.childThreadId);
+      assert.isNull(leaf.appThread.activeProviderThreadId);
+      assert.equal(leaf.appThread.creationSource, "provider");
+      const linked = yield* takeEvent((event) => event.type === "subagent.updated");
+      if (linked.type !== "subagent.updated") throw new Error("Missing nested card");
+      assert.equal(linked.subagent.childThreadId, leaf.appThread.id);
+      assert.equal(linked.subagent.threadId, running.subagent.childThreadId);
+      assert.equal(linked.subagent.parentNodeId, launch.turnItem.nodeId);
+      yield* raw("Alpha.Leaf", {
+        type: "message_update",
+        message: { role: "assistant", content: [{ type: "text", text: "Working" }] },
+      });
+      const partial = yield* takeEvent((event) => event.type === "message.updated");
+      if (partial.type !== "message.updated") throw new Error("Missing worker text");
+      assert.equal(partial.message.threadId, leaf.appThread.id);
+      assert.equal(partial.message.text, "Working");
+      assert.isTrue(partial.message.streaming);
+      yield* raw("Alpha.Leaf", {
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: "Working now." }] },
+      });
+      const done = yield* takeEvent((event) => event.type === "message.updated");
+      if (done.type !== "message.updated") throw new Error("Missing finished message");
+      assert.equal(done.message.id, partial.message.id);
+      assert.equal(done.message.text, "Working now.");
+      assert.isFalse(done.message.streaming);
+      yield* raw("Alpha.Leaf", {
+        type: "tool_execution_end",
+        toolName: "read",
+        toolCallId: "failed-read",
+        isError: true,
+        result: { content: [{ type: "text", text: "No such file" }] },
+      });
+      const failedRead = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "dynamic_tool" &&
+          event.turnItem.status === "failed",
+      );
+      if (failedRead.type !== "turn_item.updated" || failedRead.turnItem.type !== "dynamic_tool")
+        throw new Error("Missing failed worker tool");
+      assert.equal(failedRead.turnItem.threadId, leaf.appThread.id);
+      assert.equal(failedRead.turnItem.output, "No such file");
+      yield* raw("Alpha.Leaf", {
+        type: "tool_execution_start",
+        toolName: "read",
+        toolCallId: "nested-call",
+        args: { path: "file.ts" },
+      });
+      yield* fake.emit({
+        type: "subagent_lifecycle",
+        payload: { ...payload("Alpha.Leaf"), parentToolCallId: "nested-call", status: "aborted" },
+      });
+      const stopped = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "dynamic_tool" &&
+          event.turnItem.status === "interrupted",
+      );
+      if (stopped.type !== "turn_item.updated") throw new Error("Tool was left running");
+      assert.equal(stopped.turnItem.threadId, leaf.appThread.id);
+      assert.notEqual(stopped.turnItem.id, launch.turnItem.id);
       yield* progress("Beta", "completed", ["last", "first"]);
       yield* lifecycle("Beta", "completed");
       const finished = yield* takeEvent(
@@ -1061,7 +1152,8 @@ describe("OMP native RPC", () => {
       if (beta.type !== "turn_item.updated" || beta.turnItem.type !== "subagent")
         throw new Error("Expected Beta's final card");
       assert.equal(beta.turnItem.result, "B".repeat(10_000));
-      assert.isNull(beta.turnItem.childThreadId);
+      assert.isNotNull(beta.turnItem.childThreadId);
+      assert.equal(beta.turnItem.childThreadId, preview.subagent.childThreadId);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

@@ -104,6 +104,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     type: Schema.Literal("app_thread.created"),
     driver: ProviderDriverKind,
     appThread: OrchestrationV2AppThread,
+    /** Detached workers can spawn another child after their owning run's root turn ends. */
+    ownerRunId: Schema.optional(RunId),
     createOnly: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({

@@ -1,5 +1,6 @@
 import {
   AuthTerminalOperateScope,
+  NATIVE_OMP_TERMINAL_ID,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
@@ -92,8 +93,11 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
     panelSurfaces.flatMap((surface) => (surface.kind === "terminal" ? surface.terminalIds : [])),
   );
   const drawerTerminalSessions =
-    knownTerminalSessions?.filter((session) => !panelTerminalIds.has(session.target.terminalId)) ??
-    [];
+    knownTerminalSessions?.filter(
+      (session) =>
+        session.target.terminalId !== NATIVE_OMP_TERMINAL_ID &&
+        !panelTerminalIds.has(session.target.terminalId),
+    ) ?? [];
   const terminalLabelsById = new Map<string, string>();
   for (const session of drawerTerminalSessions) {
     terminalLabelsById.set(

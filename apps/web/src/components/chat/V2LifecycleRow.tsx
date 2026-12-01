@@ -540,13 +540,6 @@ function SubagentTimelineLink(props: {
       <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
         {props.event ? props.event.timestamp : <SubagentElapsed agent={timing} />}
       </span>
-      {canOpen && open === null && continuation ? (
-        <ContinueWorkerButton
-          environmentId={props.parentRef.environmentId}
-          input={continuation}
-          onOpen={(id) => props.onOpenThread(id)}
-        />
-      ) : null}
       {open !== null ? (
         <ChevronRightIcon
           aria-hidden
@@ -557,7 +550,7 @@ function SubagentTimelineLink(props: {
   );
   const className =
     "group/subagent flex w-full min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 text-left";
-  return (
+  const link = (
     <Tooltip>
       <TooltipTrigger
         delay={200}
@@ -595,6 +588,17 @@ function SubagentTimelineLink(props: {
         />
       </ThreadHoverCardPopup>
     </Tooltip>
+  );
+  if (!canOpen || !continuation) return link;
+  return (
+    <div className="flex min-w-0 items-center gap-1">
+      {link}
+      <ContinueWorkerButton
+        environmentId={props.parentRef.environmentId}
+        input={continuation}
+        onOpen={(id) => props.onOpenThread(id)}
+      />
+    </div>
   );
 }
 

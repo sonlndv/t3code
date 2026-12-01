@@ -1,6 +1,6 @@
 import "~/index.css";
 import * as DateTime from "effect/DateTime";
-import { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, NodeId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -73,6 +73,7 @@ import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { ScrollArea } from "../ui/scroll-area";
 import { ToastProvider } from "../ui/toast";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
+import { OmpWorkersMenu } from "./OmpWorkersMenu";
 
 const environmentId = EnvironmentId.make("environment");
 const threadId = ThreadId.make("fork");
@@ -98,6 +99,46 @@ function setup() {
     providerSessions: [{ id: "session", status: "ready" }],
   };
 }
+
+it("opens a running OMP worker from the composer without offering unrelated tasks", async () => {
+  const projection = makeThreadProjectionFixture();
+  const id = ThreadId.make("live-worker");
+  const worker = {
+    id: NodeId.make("worker"),
+    threadId,
+    runId: null,
+    parentNodeId: NodeId.make("task"),
+    origin: "provider_native",
+    createdBy: "agent",
+    driver: ProviderDriverKind.make("omp"),
+    providerInstanceId: projection.thread.providerInstanceId,
+    providerThreadId: null,
+    childThreadId: id,
+    nativeTaskRef: null,
+    prompt: "Review",
+    title: "Release review",
+    model: null,
+    status: "running",
+    result: null,
+    startedAt: null,
+    completedAt: null,
+    updatedAt: projection.thread.updatedAt,
+  } as const;
+  const onOpen = vi.fn();
+  await using screen = await render(
+    <OmpWorkersMenu
+      environmentId={environmentId}
+      projection={{
+        runs: [],
+        subagents: [worker, { ...worker, id: NodeId.make("older"), childThreadId: null }],
+      }}
+      onOpenThread={onOpen}
+    />,
+  );
+  await screen.getByRole("button", { name: "1 subagent" }).click();
+  await page.getByRole("menuitem", { name: /Release review.*Running/i }).click();
+  expect(onOpen).toHaveBeenCalledWith(id);
+});
 
 it.each([
   ["merge", "Could not merge back"],

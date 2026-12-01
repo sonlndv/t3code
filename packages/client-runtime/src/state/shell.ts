@@ -3,6 +3,7 @@ import type { MFunctionType } from "gt-i18n/types";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   linkOriginIsFenced,
+  isProviderNativeSubagentThread,
   resolveProjectProviderInstanceEnabled,
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
@@ -49,7 +50,7 @@ import {
 } from "./shellReducer.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
-import type { EnvironmentThreadShell } from "./models.ts";
+import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
 
 export function canOpenNativeOmpTerminal(
   config: Pick<ServerConfig, "featureFlags" | "environment" | "settings"> | null | undefined,
@@ -59,7 +60,13 @@ export function canOpenNativeOmpTerminal(
   const instance = thread.providerInstanceId;
   return (
     thread.environmentId === config.environment.environmentId &&
-    thread.archivedAt !== null &&
+    (thread.archivedAt !== null ||
+      (config.featureFlags.nativeOmpHandoff === true &&
+        !threadRuntimeIsActive(thread.runtime) &&
+        !isProviderNativeSubagentThread(thread.source) &&
+        !thread.hasPendingApprovals &&
+        !thread.hasPendingUserInput &&
+        thread.pendingBackgroundTasks.length === 0)) &&
     thread.deletedAt === null &&
     thread.activeProviderThreadId !== null &&
     thread.modelSelection.instanceId === instance &&

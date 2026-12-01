@@ -79,6 +79,7 @@ function setup(
   options: {
     readonly terminalId?: string;
     readonly initialInput?: string;
+    readonly onNativeOmpQuit?: () => void;
     readonly beforeCommand?: (name: string, input: CommandInput) => Promise<void>;
     readonly resizeFailure?: () => boolean;
   } = {},
@@ -146,6 +147,7 @@ function setup(
       initialInput: options.initialInput,
       canOperate: () => access.canOperate,
       onExit: () => exits.push(true),
+      ...(options.onNativeOmpQuit ? { onNativeOmpQuit: options.onNativeOmpQuit } : {}),
       onLiveChange: (value) => live.push(value),
     },
   );
@@ -381,6 +383,25 @@ it("keeps native OMP exit diagnostics visible without restarting on a later atta
   expect(of("open")).toEqual([]);
   expect(of("close")).toEqual([]);
   expect(exits).toEqual([]);
+});
+
+it("returns a clean native quit to the chat without closing or reopening a replacement PTY", () => {
+  let returns = 0;
+  const { attached, emit, mount, of } = setup({
+    terminalId: NATIVE_OMP_TERMINAL_ID,
+    onNativeOmpQuit: () => {
+      returns++;
+    },
+  });
+  mount(attached);
+  emit({ status: "exited", version: 1, exitCode: 1 });
+  expect(returns).toBe(0);
+  emit({ status: "running", version: 2 });
+  emit({ status: "exited", version: 3, exitCode: 0 });
+  emit({ status: "exited", version: 4, exitCode: 0 });
+  expect(returns).toBe(1);
+  expect(of("close")).toEqual([]);
+  expect(of("open")).toEqual([]);
 });
 
 it("does not reopen an ended shell after a viewer is granted operate", () => {

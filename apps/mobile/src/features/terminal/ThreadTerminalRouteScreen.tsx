@@ -301,7 +301,11 @@ type ThreadTerminalRouteScreenProps = StaticScreenProps<{
   readonly environmentId: string;
   readonly threadId: string;
   readonly terminalId?: string;
-  readonly nativeOmp?: { readonly title: string; readonly cwd: string };
+  readonly nativeOmp?: {
+    readonly title: string;
+    readonly cwd: string;
+    readonly fromChat?: boolean;
+  };
 }>;
 
 type ThreadSelection = ReturnType<typeof useThreadSelection>;
@@ -520,10 +524,12 @@ function ThreadTerminal(props: {
     environmentId: String(selectedThread.environmentId),
     threadId: String(selectedThread.id),
     readFallbackTerminalId: () =>
-      previousLiveTerminalId({
-        sessions: readLiveTerminalSessions(selectedThread.environmentId, selectedThread.id),
-        exitedTerminalId: terminalId,
-      }),
+      isNativeOmp
+        ? null
+        : previousLiveTerminalId({
+            sessions: readLiveTerminalSessions(selectedThread.environmentId, selectedThread.id),
+            exitedTerminalId: terminalId,
+          }),
   });
   const [terminalSessionDriver] = useState(() =>
     terminalEnvironment.createSession({
@@ -537,6 +543,9 @@ function ThreadTerminal(props: {
       canOperate: () =>
         readEnvironmentScope(selectedThread.environmentId, AuthTerminalOperateScope),
       onExit: exitNavigation.exited,
+      ...(isNativeOmp && params.nativeOmp?.fromChat
+        ? { onNativeOmpQuit: exitNavigation.exited }
+        : {}),
       onLiveChange: (live) => {
         if (live) exitNavigation.restarted();
         pasteSession.reset(live);

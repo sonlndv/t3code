@@ -4702,6 +4702,8 @@
   "7d0aa349995b0bc6": "{count, plural, one {{count} voraus} other {{count} voraus}}",
   "f8cb163ff48bdbd3": "{count, plural, one {{count} zurück} other {{count} zurück}}",
   "5c78a8ae7b71af1d": "Terminal",
+  "04c3a90af4ffdbc7": "OMP öffnen",
+  "86f7920d23f2785d": "Beende OMP, um zum Chat zurückzukehren.",
   "45320f318da24812": "Keine Projektskripte",
   "251d4fc7db62f7a0": "Dieses Projekt hat noch keine gespeicherten Skripte",
   "3cdbe75d7f50b18f": "Weitere Shell für diesen Thread starten",

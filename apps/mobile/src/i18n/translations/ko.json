@@ -4680,6 +4680,8 @@
   "7d0aa349995b0bc6": "{count, plural, other {{count}개 앞섬}}",
   "f8cb163ff48bdbd3": "{count, plural, other {{count}개 뒤처짐}}",
   "5c78a8ae7b71af1d": "터미널",
+  "04c3a90af4ffdbc7": "OMP 열기",
+  "86f7920d23f2785d": "채팅으로 돌아가려면 OMP를 종료하세요.",
   "45320f318da24812": "프로젝트 스크립트 없음",
   "251d4fc7db62f7a0": "이 프로젝트에는 아직 저장된 스크립트가 없습니다",
   "3cdbe75d7f50b18f": "이 스레드에서 다른 셸 시작",
