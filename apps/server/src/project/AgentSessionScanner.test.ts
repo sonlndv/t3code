@@ -137,6 +137,10 @@ const layerScannerTest = (input: ScannerTestInput) =>
               ],
               config: {},
             },
+            [ProviderInstanceId.make("omp")]: {
+              driver: ProviderDriverKind.make("omp"),
+              enabled: false,
+            },
             ...input.providerInstances,
           },
         }),

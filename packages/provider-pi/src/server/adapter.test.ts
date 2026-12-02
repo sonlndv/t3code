@@ -963,6 +963,107 @@ describe("OMP native RPC", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "renders native OMP worker tool actions without granting the worker a provider thread",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const runtime = yield* openOmpTestSession(fake);
+        const { takeEvent } = yield* observeRuntime(runtime);
+        fake.queueState({ isSettled: true });
+        const thread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: ompTestSelection,
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, thread, "default", [], "Inspect the project", ompTestSelection);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "subagent_lifecycle",
+          payload: {
+            id: "Inspector",
+            index: 0,
+            agent: "task",
+            parentToolCallId: "task",
+            status: "started",
+          },
+        });
+        const opened = yield* takeEvent((event) => event.type === "app_thread.created");
+        if (opened.type !== "app_thread.created") throw new Error("Missing worker");
+        const raw = (toolName: string, phase: string, fields: Record<string, unknown>) =>
+          fake.emit({
+            type: "subagent_event",
+            payload: {
+              id: "Inspector",
+              event: { toolName, toolCallId: toolName, type: `tool_execution_${phase}`, ...fields },
+            },
+          });
+        const item = Effect.fnUntraced(function* (tool: string, status = "completed") {
+          const update = yield* takeEvent(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === tool &&
+              event.turnItem.status === status,
+          );
+          if (update.type !== "turn_item.updated") throw new Error("Missing worker tool");
+          return update.turnItem;
+        });
+        yield* raw("bash", "start", { args: { command: "check" } });
+        const started = yield* item("bash", "running");
+        assert.include(started, {
+          type: "command_execution",
+          input: "check",
+          threadId: opened.appThread.id,
+          runId: null,
+          providerThreadId: null,
+        });
+        for (const [text, chunk] of [
+          ["a", "a"],
+          ["aé", "é"],
+        ] as const) {
+          yield* raw("bash", "update", { partialResult: { content: text } });
+          const delta = yield* takeEvent((event) => event.type === "command_output.delta");
+          assert.include(delta, { threadId: opened.appThread.id, itemId: started.id, chunk });
+        }
+        yield* raw("bash", "end", {
+          isError: true,
+          result: { content: "aé", details: { exitCode: 1 } },
+        });
+        const shell = yield* item("bash", "failed");
+        assert.include(shell, {
+          type: "command_execution",
+          input: "check",
+          output: "aé",
+          exitCode: 1,
+        });
+        yield* raw("write", "start", { args: { path: "src/a.ts", content: "export {};" } });
+        yield* raw("write", "end", { result: { details: { patch: "+export {};" } } });
+        const edit = yield* item("write");
+        assert.include(edit, {
+          type: "file_change",
+          fileName: "src/a.ts",
+          newStr: "export {};",
+          diffStr: "+export {};",
+        });
+        yield* raw("read", "end", { args: { path: "@preview.png" }, result: { content: "image" } });
+        const read = yield* item("read");
+        assert.include(read, { title: "Read preview.png", viewedImagePath: "preview.png" });
+        for (const [name, args, title] of [
+          ["grep", { pattern: "needle", path: "src" }, "Searched needle in src"],
+          ["glob", { path: "src/*.ts" }, "Searched files src/*.ts"],
+          ["extension_probe", { key: "some input" }, "extension_probe"],
+        ] as const) {
+          yield* raw(name, "start", { args });
+          yield* raw(name, "end", { result: { content: "some output" } });
+          const result = yield* item(name);
+          if (result.type !== "dynamic_tool") throw new Error("Missing tool details");
+          assert.include(result, { title, output: "some output", toolName: name });
+          assert.deepEqual(result.input, args);
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("keeps native OMP workers and their late results on the spawning turn", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;

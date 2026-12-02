@@ -53,6 +53,13 @@ import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { parseGitfileTarget } from "./worktreeContainer.ts";
 import {
+  OmpJournalFields,
+  ompTaskRefs,
+  selectOmpField,
+  type OmpJournalEntry,
+  type OmpWorkerJournal,
+} from "./OmpJournalImport.ts";
+import {
   createTranscriptJsonReader,
   createTranscriptJsonSelector,
   TranscriptJsonLimitError,
@@ -171,6 +178,7 @@ const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
 const decodeOmpSettings = Schema.decodeUnknownOption(OmpSettings);
 const decodeTranscriptRecord = Schema.decodeUnknownOption(Schema.fromJsonString(TranscriptRecord));
 const decodeTranscriptValue = Schema.decodeUnknownOption(TranscriptRecord);
+const decodeOmpFields = Schema.decodeUnknownOption(OmpJournalFields);
 const decodePiEntryLinks = Schema.decodeUnknownOption(
   Schema.Struct({
     type: TranscriptRecord.fields.type,
@@ -189,6 +197,7 @@ const selectTranscriptPath = createTranscriptJsonSelector(TranscriptRecord);
 const selectCwdPath = createTranscriptJsonSelector(
   Schema.Struct({
     cwd: Schema.String,
+    parentSession: Schema.String,
     type: Schema.String,
     runtime: Schema.Struct({ version: Schema.String }),
     message: Schema.Struct({ role: Schema.String }),
@@ -221,7 +230,7 @@ const decodeCodexSessionIndexEntry = Schema.decodeUnknownOption(
   Schema.fromJsonString(CodexSessionIndexEntry),
 );
 
-type DecodedTranscriptRecord = typeof TranscriptRecord.Type;
+type DecodedTranscriptRecord = typeof TranscriptRecord.Type & OmpJournalEntry;
 
 interface AgentSessionTranscriptMetadata {
   readonly source: AgentSessionSource;
@@ -252,6 +261,7 @@ export type AgentSessionRecentThread =
   | {
       readonly _tag: "Importable";
       readonly thread: AgentSessionThread;
+      readonly workers?: ReadonlyArray<OmpWorkerJournal>;
       readonly source: AgentSessionImportSource;
       /** The root's linked worktree the session ran in, or null when it ran in the root. */
       readonly worktree: { readonly path: string; readonly branch: string | null } | null;
@@ -1376,7 +1386,15 @@ export const make = Effect.gen(function* () {
                 "type" in value
               ) {
                 if (value.type === "title") hasOmpTitle = true;
-                if (value.type === "session") piHeaderCwd = extractCwd(value, source) || null;
+                if (value.type === "session") {
+                  // An orphaned worker directory isn't a cwd bucket if its parent journal is gone.
+                  if (
+                    "parentSession" in value &&
+                    value.parentSession === `${path.dirname(transcript.filePath)}.jsonl`
+                  )
+                    return false;
+                  piHeaderCwd = extractCwd(value, source) || null;
+                }
                 if (piHeaderCwd !== null) {
                   if (hasOmpTitle || hasOmpRuntime(value))
                     return source === "omp" ? piHeaderCwd : false;
@@ -1453,6 +1471,7 @@ export const make = Effect.gen(function* () {
     source: AgentSessionSource,
     decompressionBudget: { bytesRemaining: number },
     prefix?: { readonly endByteOffset: number; readonly historyBytes: number },
+    worker?: { parent: string; parentAlias: string; cwd: string; cwdAlias: string },
   ) {
     const compressed = isCompressedTranscript(filePath);
     const readToEnd = compressed && prefix === undefined;
@@ -1466,7 +1485,7 @@ export const make = Effect.gen(function* () {
     }
 
     return yield* Effect.scoped(
-      fileSystem.open(filePath, { flag: "r" }).pipe(
+      fileSystem.open(filePath, { flag: "r", noFollow: source === "omp" }).pipe(
         Effect.flatMap((file) =>
           Effect.gen(function* () {
             if (!sameTranscriptIdentity(expected, transcriptIdentity(filePath, yield* file.stat))) {
@@ -1488,7 +1507,12 @@ export const make = Effect.gen(function* () {
                 });
               }
             };
-            let reader = createTranscriptJsonReader(reserve, selectTranscriptPath);
+            const select =
+              source === "omp"
+                ? (parts: ReadonlyArray<string | number | null>) =>
+                    selectTranscriptPath(parts) || selectOmpField(parts, worker !== undefined)
+                : selectTranscriptPath;
+            let reader = createTranscriptJsonReader(reserve, select);
             let decoder = new TextDecoder();
             let recordStarted = false;
 
@@ -1512,6 +1536,33 @@ export const make = Effect.gen(function* () {
                 if (shouldRetainDecodedRecord(source, decoded.value)) {
                   if (source === "claudeAgent") {
                     historyBytes += recordBytes - claudeHistory.push(decoded.value, recordBytes);
+                  } else if (source === "omp") {
+                    const omp = Option.getOrUndefined(decodeOmpFields(value));
+                    const record = decoded.value;
+                    if (worker && Option.isNone(cwd) && record.type !== "title") return false;
+                    if (
+                      worker &&
+                      record.type === "session" &&
+                      (!record.id ||
+                        (record.cwd !== worker.cwd && record.cwd !== worker.cwdAlias) ||
+                        (omp?.parentSession !== worker.parent &&
+                          omp?.parentSession !== worker.parentAlias))
+                    )
+                      return false;
+                    // Root tool output isn't imported. Keep only its allocated task IDs and outcomes.
+                    if (!worker && record.type === "message" && !isPiConversationRecord(record)) {
+                      const { message: _message, ...links } = record;
+                      if (omp?.message?.toolName === "task") {
+                        records.push({
+                          ...links,
+                          omp: { message: { ...omp.message, content: undefined } },
+                        });
+                        historyBytes += recordBytes;
+                      } else records.push(links);
+                    } else {
+                      records.push({ ...record, omp });
+                      historyBytes += recordBytes;
+                    }
                   } else if (
                     usesPiJournal(source) &&
                     decoded.value.type === "message" &&
@@ -1527,7 +1578,7 @@ export const make = Effect.gen(function* () {
                 }
               }
               recordBytes = 0;
-              reader = createTranscriptJsonReader(reserve, selectTranscriptPath);
+              reader = createTranscriptJsonReader(reserve, select);
               decoder = new TextDecoder();
               recordStarted = false;
               return records.length <= MAX_IMPORT_RECORDS;
@@ -1865,6 +1916,14 @@ export const make = Effect.gen(function* () {
         break;
       }
       const entryPath = path.join(sessionsDir, entry);
+      if (
+        !entry.endsWith(".jsonl") &&
+        !Option.exists(
+          yield* fileSystem.lstat(entryPath).pipe(Effect.option),
+          (stats) => stats.type === "Directory",
+        )
+      )
+        continue;
       const filePaths = entry.endsWith(".jsonl")
         ? [entryPath]
         : (yield* readDirectory(entryPath))
@@ -1877,7 +1936,7 @@ export const make = Effect.gen(function* () {
           break;
         }
         operationsRemaining -= 1;
-        const stats = yield* statOption(filePath);
+        const stats = yield* fileSystem.lstat(filePath).pipe(Effect.option);
         if (
           Option.isSome(stats) &&
           stats.value.type === "File" &&
@@ -2355,6 +2414,7 @@ export const make = Effect.gen(function* () {
     let bytesRemaining = MAX_IMPORT_BYTES;
     const decompressionBudget = { bytesRemaining: MAX_IMPORT_BYTES };
     let transcriptsRemaining = MAX_IMPORT_TRANSCRIPTS;
+    let workerProbesRemaining = MAX_IMPORT_TRANSCRIPTS;
     const codexRolloutPaths = new Map<ProviderInstanceId, ReadonlyMap<string, string>>();
     const codexRolloutPath = (providerInstanceId: ProviderInstanceId, rolloutId: string) => {
       let paths = codexRolloutPaths.get(providerInstanceId);
@@ -2413,6 +2473,63 @@ export const make = Effect.gen(function* () {
       }
       return prefixes.flat();
     });
+    const readOmpChildren = Effect.fn("AgentSessionScanner.readOmpChildren")(function* (
+      parentFile: string,
+      parentRecords: ReadonlyArray<DecodedTranscriptRecord>,
+      parentAlias: string,
+      cwd: string,
+      budget: { historyBytes: number; cwdAlias: string },
+      parentId?: string,
+    ): Effect.fn.Return<Array<OmpWorkerJournal>> {
+      const children: Array<OmpWorkerJournal> = [];
+      for (const task of ompTaskRefs(activePiBranch(parentRecords), parentId)) {
+        if (workerProbesRemaining <= 0 || budget.historyBytes >= MAX_IMPORT_HISTORY_BYTES) break;
+        workerProbesRemaining--;
+        const file = path.join(parentFile.slice(0, -6), `${task.id}.jsonl`);
+        // Capture identity before verifying the canonical path; readTranscript checks the open descriptor against it.
+        const stats = yield* statOption(file);
+        if (Option.isNone(stats) || stats.value.type !== "File") continue;
+        if ((yield* fileSystem.realPath(file).pipe(Effect.orElseSucceed(() => ""))) !== file)
+          continue;
+        const identity = transcriptIdentity(file, stats.value);
+        if (identity.size > bytesRemaining) continue;
+        bytesRemaining -= identity.size;
+        const snapshot = yield* readTranscript(
+          file,
+          identity,
+          "omp",
+          decompressionBudget,
+          { endByteOffset: identity.size, historyBytes: budget.historyBytes },
+          { parent: parentFile, parentAlias, cwd, cwdAlias: budget.cwdAlias },
+        );
+        if (!snapshot) continue;
+        const header = snapshot.records.find((entry) => entry.type === "session");
+        if (!header?.id) continue;
+        const branch = activePiBranch(snapshot.records);
+        const init = branch.find((entry) => entry.type === "session_init");
+        const call = init?.omp?.parentToolCallId;
+        if (call ? call !== task.callId : !task.confirmed) continue;
+        budget.historyBytes = snapshot.historyBytes;
+        children.push({
+          task,
+          sessionId: header.id,
+          timestamp: normalizeTimestamp(
+            header.timestamp,
+            DateTime.formatIso(DateTime.makeUnsafe(identity.mtimeMs ?? nowMs)),
+          ),
+          entries: branch.filter((entry) => entry.type === "message" && entry.omp?.message),
+          children: yield* readOmpChildren(
+            file,
+            snapshot.records,
+            path.join(parentAlias.slice(0, -6), `${task.id}.jsonl`),
+            cwd,
+            budget,
+            task.id,
+          ),
+        });
+      }
+      return children;
+    });
     return Stream.fromIteratorSucceed(eligibleTranscripts.values(), 1).pipe(
       Stream.mapEffect(({ candidate, transcript }) =>
         Effect.gen(function* () {
@@ -2427,11 +2544,32 @@ export const make = Effect.gen(function* () {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
           const identity = transcriptIdentity(transcript.filePath, stats.value);
+          const canonicalOmpFile =
+            candidate.source === "omp"
+              ? path.join(
+                  yield* realPathOf(candidate.homePath),
+                  path.relative(candidate.homePath, transcript.filePath),
+                )
+              : null;
+          if (
+            canonicalOmpFile !== null &&
+            (yield* fileSystem
+              .realPath(transcript.filePath)
+              .pipe(Effect.orElseSucceed(() => ""))) !== canonicalOmpFile
+          )
+            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           const completedSource = completed?.find(
             (source) =>
               source.provider === candidate.source && sameTranscriptIdentity(source, identity),
           );
-          if (completedSource !== undefined) {
+          // A worker can finish (or its file can appear) without changing its parent's journal.
+          const inspectWorkers =
+            canonicalOmpFile !== null &&
+            Option.exists(
+              yield* fileSystem.lstat(canonicalOmpFile.slice(0, -6)).pipe(Effect.option),
+              (stat) => stat.type === "Directory",
+            );
+          if (completedSource !== undefined && !inspectWorkers) {
             const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
             if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
             importedSessions.add(sessionKey);
@@ -2441,7 +2579,7 @@ export const make = Effect.gen(function* () {
             });
           }
           if (
-            transcriptsRemaining === 0 ||
+            (completedSource === undefined && transcriptsRemaining === 0) ||
             identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
             identity.size > bytesRemaining ||
             (isCompressedTranscript(transcript.filePath) &&
@@ -2510,7 +2648,7 @@ export const make = Effect.gen(function* () {
           }
           // Unusable transcripts still cost bytes, but charging a slot would block older
           // sessions on every retry because those files are never recorded as imported.
-          transcriptsRemaining -= 1;
+          if (completedSource === undefined) transcriptsRemaining -= 1;
           let savedTitle: string | undefined;
           if (candidate.source === "codex") {
             const names =
@@ -2535,6 +2673,17 @@ export const make = Effect.gen(function* () {
             _tag: "Importable",
             thread:
               savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
+            ...(inspectWorkers
+              ? {
+                  workers: yield* readOmpChildren(
+                    canonicalOmpFile,
+                    snapshot.records,
+                    transcript.filePath,
+                    yield* realPathOf(expandedCwd),
+                    { historyBytes: snapshot.historyBytes, cwdAlias: snapshot.cwd.value },
+                  ),
+                }
+              : {}),
             source,
             worktree,
           });

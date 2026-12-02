@@ -312,6 +312,224 @@ it.effect(
 );
 
 it.effect(
+  "restores linked OMP worker journals, including later nested entries, without claiming them",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "omp-tree-import-" });
+      const workspace = path.join(tmp, "workspace");
+      const journals = path.join(tmp, "journals");
+      const parent = path.join(journals, "main.jsonl");
+      const worker = path.join(journals, "main", "Review.jsonl");
+      const nested = path.join(journals, "main", "Review", "Review.Check.jsonl");
+      yield* fs.makeDirectory(workspace);
+      yield* fs.makeDirectory(path.dirname(nested), { recursive: true });
+      const entry = (id: string, parentId: string | null, message: object) => ({
+        type: "message",
+        id,
+        parentId,
+        timestamp,
+        runtime: { version: "19.4.1" },
+        message,
+      });
+      const user = entry("u", null, {
+        role: "user",
+        content: [{ type: "text", text: "Check it" }],
+      });
+      const tasks = (ids: string[]) => [
+        entry("call", "u", {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "task",
+              id: "spawn",
+              arguments: { tasks: ids.map((name) => ({ name, task: "Inspect" })) },
+            },
+          ],
+        }),
+        entry("result", "call", {
+          role: "toolResult",
+          toolName: "task",
+          toolCallId: "spawn",
+          content: [{ type: "text", text: "done" }],
+          details: {
+            results: ids.map((id) => ({
+              id,
+              agent: "task",
+              exitCode: 0,
+              task: "Inspect",
+              output: "Done",
+            })),
+          },
+        }),
+      ];
+      const write = Effect.fn(function* (
+        file: string,
+        id: string,
+        parentSession: string | null,
+        entries: ReadonlyArray<object>,
+      ) {
+        yield* fs.writeFileString(
+          file,
+          [
+            { type: "title", v: 1, title: id, pad: " " },
+            {
+              type: "session",
+              version: 3,
+              id,
+              cwd: workspace,
+              timestamp,
+              ...(parentSession ? { parentSession } : {}),
+            },
+            ...entries,
+          ]
+            .map((r) => JSON.stringify(r))
+            .join("\n") + "\n",
+        );
+        yield* fs.utimes(
+          file,
+          DateTime.toEpochMillis(now) / 1000,
+          DateTime.toEpochMillis(now) / 1000,
+        );
+      });
+      yield* TestClock.setTime(DateTime.toEpochMillis(now));
+      yield* write(parent, "native-root", null, [
+        user,
+        ...tasks(["Review", "Missing", "../outside", "Link", "Wrong"]),
+      ]);
+      yield* write(worker, "native-review", parent, [
+        user,
+        ...tasks(["Review.Check"]),
+        entry("shell", "result", {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "bash",
+              id: "cmd",
+              arguments: { command: "git status --short" },
+            },
+          ],
+        }),
+        entry("shell-result", "shell", {
+          role: "toolResult",
+          toolName: "bash",
+          toolCallId: "cmd",
+          isError: true,
+          content: [{ type: "text", text: "not a git repository" }],
+          details: { exitCode: 128 },
+        }),
+      ]);
+      yield* write(path.join(journals, "main", "Hidden.jsonl"), "unreferenced", parent, [user]);
+      yield* write(path.join(journals, "main", "Wrong.jsonl"), "wrong", nested, [user]);
+      const outside = path.join(tmp, "outside.jsonl");
+      yield* write(outside, "unrelated", parent, [user]);
+      yield* fs.symlink(outside, path.join(journals, "main", "Link.jsonl"));
+      const scannerContext = yield* Layer.build(
+        AgentSessionScanner.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerConfig.layerTest(tmp, { prefix: "omp-import-config-" }),
+              ServerSettings.layerTest({
+                providerInstances: {
+                  ...Object.fromEntries(
+                    ["pi", "claudeAgent", "codex"].map((driver) => [
+                      driver,
+                      { driver: ProviderDriverKind.make(driver), enabled: false },
+                    ]),
+                  ),
+                  [ProviderInstanceId.make("omp")]: {
+                    driver: ProviderDriverKind.make("omp"),
+                    enabled: true,
+                    environment: [
+                      { name: "PI_CODING_AGENT_SESSION_DIR", value: journals, sensitive: false },
+                    ],
+                  },
+                },
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+              Layer.succeed(
+                ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+                yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+              ),
+            ),
+          ),
+        ),
+      );
+      const importer = yield* makeImporter([], Effect.void, undefined, undefined, undefined, {
+        workspaceRoot: workspace,
+        scanner: Context.get(scannerContext, AgentSessionScanner.AgentSessionScanner),
+      });
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      const rootId = ThreadId.make("import:omp:native-root");
+      const root = yield* projections.getThreadRecords(rootId, ["subagents", "messages"]);
+      expect(root.subagents.map((agent) => agent.nativeTaskRef?.nativeId)).toEqual(["Review"]);
+      const reviewId = root.subagents[0]!.childThreadId!;
+      const review = yield* projections.getThreadRecords(reviewId, ["subagents", "turnItems"]);
+      expect(review.thread.lineage).toEqual({
+        parentThreadId: rootId,
+        rootThreadId: rootId,
+        relationshipToParent: "subagent",
+      });
+      expect(review.thread.activeProviderThreadId).toBeNull();
+      expect(review.subagents).toEqual([]);
+      expect(review.turnItems).toContainEqual(
+        expect.objectContaining({
+          type: "dynamic_tool",
+          toolName: "task",
+          status: "completed",
+          output: "done",
+        }),
+      );
+      expect(review.turnItems).toContainEqual(
+        expect.objectContaining({
+          type: "command_execution",
+          input: "git status --short",
+          status: "failed",
+          exitCode: 128,
+          output: "not a git repository",
+        }),
+      );
+      // Neither the parent nor Review changes when the missing file lands.
+      const answer = entry("answer", "u", {
+        role: "assistant",
+        content: [{ type: "text", text: "Verified" }],
+      });
+      yield* write(nested, "native-check", worker, [user, answer]);
+      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+      const linked = yield* projections.getThreadRecords(reviewId, ["subagents"]);
+      expect(linked.subagents.map((agent) => agent.nativeTaskRef?.nativeId)).toEqual([
+        "Review.Check",
+      ]);
+      const checkId = linked.subagents[0]!.childThreadId!;
+      const check = yield* projections.getThreadRecords(checkId, ["messages", "providerThreads"]);
+      expect(check.thread.lineage).toEqual({
+        parentThreadId: reviewId,
+        rootThreadId: rootId,
+        relationshipToParent: "subagent",
+      });
+      expect(check.messages.map((m) => m.text)).toEqual(["Check it", "Verified"]);
+      expect(check.providerThreads).toEqual([]);
+      // A partial projection must recover the missing entry, not duplicate the surviving entry.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = ${check.messages[1]!.id}`;
+      yield* importer.run;
+      const repaired = yield* projections.getThreadRecords(checkId, ["messages", "turnItems"]);
+      expect(repaired.messages.map((message) => message.text)).toEqual(["Check it", "Verified"]);
+      expect(repaired.turnItems.map((item) => item.type)).toEqual([
+        "user_message",
+        "assistant_message",
+      ]);
+      const eventCount = importer.published.length;
+      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect(importer.published.length).toBe(eventCount);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(persistence, NodeServices.layer))),
+);
+
+it.effect(
   "ignores owned sessions, including archived and deleted threads, but imports other instances and unowned sessions",
   () =>
     Effect.gen(function* () {

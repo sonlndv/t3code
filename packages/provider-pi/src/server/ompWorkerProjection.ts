@@ -18,10 +18,25 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { piRecordField as field, piRecordString as string } from "./rpc.ts";
 import { OMP_FLAVOR } from "./flavor.ts";
+import {
+  contentText,
+  isPiShellTool,
+  piCommandDelta,
+  piToolPresentation,
+} from "./piToolPresentation.ts";
 
 const driver = OMP_FLAVOR.driverKind;
 const ref = (nativeId: string) => ({ driver, nativeId, strength: "strong" as const });
-type DynamicTool = Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> & { nodeId: NodeId };
+interface WorkerToolCall {
+  name: string;
+  args: unknown;
+  result: unknown;
+  parent: string | undefined;
+  ordinal: number;
+  startedAt: DateTime.Utc;
+  lastPublished: DateTime.Utc;
+  outputBytes: number;
+}
 
 export interface OmpWorkerProjection {
   thread: OrchestrationV2AppThread;
@@ -41,8 +56,6 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
   subagentId: NodeId;
   id: string;
   title: string;
-  text: (content: unknown) => string;
-  output: (result: unknown, toolName: string) => unknown;
 }) {
   const { derive, emit, owner } = input;
   const startedAt = yield* DateTime.now;
@@ -100,7 +113,7 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
   let ordinal = 0;
   const nextOrdinal = () => ++ordinal;
   const toolIdentity = (id: string) => identity(`tool:${id}`);
-  const openTools = new Map<string, DynamicTool>();
+  const openTools = new Map<string, WorkerToolCall>();
   let current:
     | { key: string; ordinal: number; at: DateTime.Utc; lastSent?: number; message: unknown }
     | undefined;
@@ -108,7 +121,7 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
     if (!current) return;
     const role = string(current.message, "role");
     if (role !== "assistant" && role !== "user") return;
-    const text = input.text(field(current.message, "content"));
+    const text = contentText(field(current.message, "content"));
     if (!text && current.lastSent === undefined) return;
     const id = identity(current.key);
     const { message, turnItem } = makeSubagentConversationArtifacts({
@@ -143,7 +156,34 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
     });
     current.lastSent = DateTime.toEpochMillis(now);
   });
-  const publishTool = Effect.fnUntraced(function* (item: DynamicTool) {
+  const publishTool = Effect.fnUntraced(function* (
+    id: string,
+    call: WorkerToolCall,
+    status: "running" | "failed" | "interrupted" | "completed",
+    now: DateTime.Utc,
+  ) {
+    const key = toolIdentity(id);
+    const parentKey = call.parent ? toolIdentity(call.parent) : undefined;
+    const item = {
+      id: derive.turnItemFromProviderItem(key),
+      nodeId: derive.nodeFromProviderItem(key),
+      threadId: thread.id,
+      runId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: ref(id),
+      parentItemId: parentKey ? derive.turnItemFromProviderItem(parentKey) : null,
+      ordinal: call.ordinal,
+      ...piToolPresentation(call.name, call.args, call.result, {
+        isOmp: true,
+        isError: status === "failed",
+      }),
+      status,
+      startedAt: call.startedAt,
+      updatedAt: now,
+      completedAt: status === "running" ? null : now,
+    } satisfies OrchestrationV2TurnItem;
+    call.lastPublished = now;
     yield* emit({
       type: "node.updated",
       driver,
@@ -151,7 +191,7 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
         id: item.nodeId,
         threadId: thread.id,
         runId: null,
-        parentNodeId: rootNodeId,
+        parentNodeId: parentKey ? derive.nodeFromProviderItem(parentKey) : rootNodeId,
         rootNodeId,
         kind: "tool_call",
         status: item.status,
@@ -202,42 +242,47 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
     )
       return;
     const id = string(event, "toolCallId");
-    const name = string(event, "toolName");
-    if (!id || !name) return;
-    const now = yield* DateTime.now;
+    if (!id) return;
     const previous = openTools.get(id);
-    if (
-      type === "tool_execution_update" &&
-      previous &&
-      DateTime.toEpochMillis(now) - DateTime.toEpochMillis(previous.updatedAt) < 50
-    )
-      return;
+    const name = string(event, "toolName") ?? previous?.name;
+    if (!name) return;
+    const now = yield* DateTime.now;
     const done = type === "tool_execution_end";
-    const output = input.output(field(event, done ? "result" : "partialResult"), name);
-    const key = toolIdentity(id);
-    const item: DynamicTool = {
-      id: derive.turnItemFromProviderItem(key),
-      nodeId: derive.nodeFromProviderItem(key),
-      threadId: thread.id,
-      runId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: ref(id),
-      parentItemId: null,
-      ordinal: previous?.ordinal ?? nextOrdinal(),
-      type: "dynamic_tool",
-      title: name,
-      toolName: name,
-      input: field(event, "args") ?? previous?.input ?? {},
-      ...(output === undefined ? {} : { output }),
-      status: done ? (field(event, "isError") === true ? "failed" : "completed") : "running",
-      startedAt: previous?.startedAt ?? now,
-      updatedAt: now,
-      completedAt: done ? now : null,
+    const call = previous ?? {
+      name,
+      ordinal: nextOrdinal(),
+      startedAt: now,
+      lastPublished: now,
+      args: undefined,
+      result: undefined,
+      parent: undefined,
+      outputBytes: 0,
     };
+    call.args = field(event, "args") ?? call.args;
+    call.result = field(event, done ? "result" : "partialResult") ?? call.result;
+    call.parent = string(event, "parentToolCallId") ?? call.parent;
+    if (!previous && !done) openTools.set(id, call);
+    if (type === "tool_execution_update") {
+      if (isPiShellTool(name)) {
+        if (!previous) yield* publishTool(id, call, "running", now);
+        const { chunk, totalBytes } = piCommandDelta(call.outputBytes, call.result);
+        call.outputBytes = totalBytes;
+        if (chunk)
+          yield* emit({
+            type: "command_output.delta",
+            driver,
+            threadId: thread.id,
+            itemId: derive.turnItemFromProviderItem(toolIdentity(id)),
+            chunk,
+          });
+        return;
+      }
+      if (previous && DateTime.toEpochMillis(now) - DateTime.toEpochMillis(call.lastPublished) < 50)
+        return;
+    }
     if (done) openTools.delete(id);
-    else openTools.set(id, item);
-    yield* publishTool(item);
+    const failed = field(event, "isError") === true || field(call.result, "isError") === true;
+    yield* publishTool(id, call, done ? (failed ? "failed" : "completed") : "running", now);
   });
   const settle = Effect.fnUntraced(function* (
     status: OrchestrationV2Subagent["status"],
@@ -247,13 +292,8 @@ export const openOmpWorkerProjection = Effect.fnUntraced(function* (input: {
       yield* publishMessage(false, now);
       current = undefined;
     }
-    for (const item of openTools.values()) {
-      yield* publishTool({
-        ...item,
-        status: status === "failed" ? "failed" : "interrupted",
-        completedAt: now,
-        updatedAt: now,
-      });
+    for (const [id, call] of openTools) {
+      yield* publishTool(id, call, status === "failed" ? "failed" : "interrupted", now);
     }
     openTools.clear();
     yield* root(status, now);

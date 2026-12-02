@@ -3,9 +3,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
-import { readToolOutputImage } from "@t3tools/shared/toolOutput";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
-import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import {
+  contentText,
+  decodePiJson,
+  isBoundedStructuredToolValue,
+  isPiShellTool,
+  piCommandDelta,
+  piToolPresentation,
+} from "./piToolPresentation.ts";
 import * as Predicate from "effect/Predicate";
 import {
   type ProviderApprovalOption,
@@ -50,7 +55,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
-import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -110,7 +114,6 @@ const PI_INHERIT_MODEL_SLUG = "default";
 const STREAM_FLUSH_MS = 50;
 const PI_REQUEST_TIMEOUT_MS = 15_000;
 const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
-const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const PI_SESSION_TIMEOUT_MS = 60_000;
 const MAX_EXTENSION_STATUSES = 32;
 const MAX_EXTENSION_STATUS_KEY_LENGTH = 256;
@@ -237,111 +240,6 @@ export interface PiAdapterV2Options {
     readonly offer: (
       request: ProviderContinuationRequests.ProviderContinuationRequest,
     ) => Effect.Effect<void>;
-  };
-}
-
-function contentText(content: unknown): string {
-  if (!Array.isArray(content)) {
-    return typeof content === "string" ? content : "";
-  }
-  return content
-    .map((block) => {
-      if (recordField(block, "type") === "text") return recordString(block, "text") ?? "";
-      return "";
-    })
-    .join("");
-}
-
-const MAX_STRUCTURED_TOOL_OUTPUT_BYTES = 64 * 1024;
-
-function isBoundedStructuredToolValue(value: unknown): boolean {
-  let bytes = MAX_STRUCTURED_TOOL_OUTPUT_BYTES;
-  let nodes = 4_096;
-  const visit = (entry: unknown, depth: number): boolean => {
-    if (depth > 32 || --nodes < 0 || bytes < 0) return false;
-    if (Array.isArray(entry)) {
-      bytes -= 2 + entry.length;
-      return entry.every((item) => visit(item, depth + 1));
-    }
-    if (Predicate.isObject(entry)) {
-      bytes -= 2;
-      for (const key in entry) {
-        if (!Object.hasOwn(entry, key)) continue;
-        if (key.length > bytes) return false;
-        bytes -= Buffer.byteLength(JSON.stringify(key), "utf8") + 2;
-        if (!visit(entry[key], depth + 1)) return false;
-      }
-      return bytes >= 0;
-    }
-    if (typeof entry === "string" && entry.length > bytes) return false;
-    bytes -= Buffer.byteLength(JSON.stringify(entry) ?? "null", "utf8");
-    return bytes >= 0;
-  };
-  return visit(value, 0);
-}
-
-function piToolOutput(result: unknown, toolName: string): unknown {
-  const rawContent = recordField(result, "content");
-  const content = Array.isArray(rawContent)
-    ? rawContent
-    : typeof rawContent === "string"
-      ? [{ type: "text", text: rawContent }]
-      : [];
-  let structured = recordField(result, "structuredContent");
-  const details = recordField(result, "details");
-  const isMcpResult =
-    toolName.startsWith("mcp__") &&
-    recordString(details, "server") !== undefined &&
-    recordString(details, "tool") !== undefined &&
-    Array.isArray(recordField(structured, "content"));
-  if (isMcpResult) {
-    structured = recordField(structured, "structuredContent");
-  }
-  if (typeof structured === "string" && structured === contentText(content)) {
-    structured = undefined;
-  }
-  // Native read mirrors image/note in structured output; drop only that mirror, retaining extension metadata.
-  if (toolName === "read" && Predicate.isObject(structured)) {
-    const image = readToolOutputImage(structured);
-    const note =
-      recordString(
-        content.find((block) => recordField(block, "type") === "text"),
-        "text",
-      ) ?? "";
-    if (
-      image !== null &&
-      Object.keys(structured).every((key) => ["type", "data", "mimeType", "note"].includes(key)) &&
-      recordString(structured, "note") === note &&
-      content.some((block) => {
-        const match = readToolOutputImage(block);
-        return match !== null && match.mimeType === image.mimeType && match.data === image.data;
-      })
-    ) {
-      structured = undefined;
-    }
-  }
-  if (structured !== undefined && !isBoundedStructuredToolValue(structured)) {
-    return {
-      content: [
-        ...content,
-        {
-          type: "text",
-          text: "Structured output omitted because it exceeds the stored result limit.",
-        },
-      ],
-    };
-  }
-  if (
-    !isMcpResult &&
-    structured === undefined &&
-    content.every((block) => recordField(block, "type") === "text")
-  ) {
-    const text = contentText(content);
-    return text.length > 0 ? text : undefined;
-  }
-  return {
-    content,
-    ...(structured === undefined ? {} : { structuredContent: structured }),
   };
 }
 
@@ -1504,17 +1402,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Pi resends the whole output tail on every update; stored snapshots grow quadratically.
       const emitCommandOutputDelta = (turn: ActivePiTurn, toolCallId: string, result: unknown) =>
         Effect.suspend(() => {
-          const text = contentText(recordField(result, "content"));
-          const tail = Buffer.from(text, "utf8");
-          const totalBytes =
-            recordNumber(recordField(recordField(result, "details"), "truncation"), "totalBytes") ??
-            tail.length;
-          const previousBytes = turn.commandOutputBytes.get(toolCallId) ?? 0;
+          const { chunk, totalBytes } = piCommandDelta(
+            turn.commandOutputBytes.get(toolCallId) ?? 0,
+            result,
+          );
           turn.commandOutputBytes.set(toolCallId, totalBytes);
-          if (totalBytes <= previousBytes) return Effect.void;
-          let start = Math.max(0, tail.length - (totalBytes - previousBytes));
-          while (start < tail.length && (tail[start]! & 0xc0) === 0x80) start++;
-          const chunk = tail.subarray(start).toString("utf8");
           if (chunk.length === 0) return Effect.void;
           return emit({
             type: "command_output.delta",
@@ -1534,7 +1426,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         phase: "start" | "update" | "end",
       ) {
         const toolCallId = recordString(event, "toolCallId");
-        let toolName = recordString(event, "toolName") ?? "tool";
+        const toolName = recordString(event, "toolName") ?? "tool";
         // Pi tags every phase of a call made through ctx.executeTool, such as from a codemode script.
         const parentToolCallId = recordString(event, "parentToolCallId");
         if (toolCallId === undefined) return;
@@ -1542,29 +1434,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           if (phase === "start") (turn.openOmpTools ??= new Map()).set(toolCallId, event);
           else if (phase === "end") turn.openOmpTools?.delete(toolCallId);
         }
-        if (phase === "update" && (toolName === "bash" || toolName === "powershell")) {
+        if (phase === "update" && isPiShellTool(toolName)) {
           yield* emitCommandOutputDelta(turn, toolCallId, event["partialResult"]);
           return;
         }
         if (phase === "start") {
           turn.toolArgs.set(toolCallId, event["args"]);
         }
-        let args = event["args"] ?? turn.toolArgs.get(toolCallId);
-        const devicePath = isOmp && toolName === "write" ? recordString(args, "path") : undefined;
-        if (isOmp) {
-          const nativeName = devicePath?.startsWith("xd://") ? devicePath.slice(5) : toolName;
-          const prefix = "mcp__t3_code_";
-          if (
-            nativeName.startsWith(prefix) &&
-            T3_MCP_TOOL_NAMES.has(nativeName.slice(prefix.length))
-          ) {
-            toolName = `mcp__t3-code__${nativeName.slice(prefix.length)}`;
-            if (devicePath?.startsWith("xd://")) {
-              const json = recordString(args, "content");
-              if (json !== undefined) args = Option.getOrElse(decodePiJson(json), () => args);
-            }
-          }
-        }
+        const args = event["args"] ?? turn.toolArgs.get(toolCallId);
         const emittedAt = yield* DateTime.now;
         const startedAt = turn.toolStartedAt.get(toolCallId) ?? emittedAt;
         turn.toolStartedAt.set(toolCallId, startedAt);
@@ -1573,7 +1450,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           event["isError"] === true ||
           (isOmp && toolName === "todo" && recordField(event["result"], "isError") === true);
         const resultRecord = completed ? event["result"] : event["partialResult"];
-        const outputText = contentText(recordField(resultRecord, "content"));
         const status = completed
           ? isError
             ? turn.interrupted
@@ -1631,96 +1507,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           });
           return;
         }
-        if (toolName === "bash" || toolName === "powershell") {
-          const exitCode =
-            recordNumber(recordField(resultRecord, "structuredContent"), "exit_code") ??
-            recordNumber(recordField(resultRecord, "details"), "exitCode");
-          yield* emit({
-            type: "turn_item.updated",
-            driver,
-            turnItem: {
-              ...shared,
-              title: toolName,
-              type: "command_execution",
-              input: recordString(args, "command") ?? "",
-              ...(outputText.length > 0 ? { output: outputText } : {}),
-              ...(exitCode === undefined ? {} : { exitCode }),
-            },
-          });
-          return;
-        }
-        if (toolName === "edit" || toolName === "write") {
-          const fileName = recordString(args, "path") ?? recordString(args, "file_path");
-          if (fileName !== undefined && !(isOmp && /^[a-z][a-z0-9+.-]*:\/\//i.test(fileName))) {
-            const diffStr =
-              recordString(recordField(resultRecord, "details"), "patch") ??
-              (isError && outputText.trim().length > 0 ? outputText : undefined);
-            const newStr = toolName === "write" ? recordString(args, "content") : undefined;
-            yield* emit({
-              type: "turn_item.updated",
-              driver,
-              turnItem: {
-                ...shared,
-                title: toolName,
-                type: "file_change",
-                fileName,
-                ...(diffStr === undefined ? {} : { diffStr }),
-                ...(newStr === undefined ? {} : { newStr }),
-              },
-            });
-            return;
-          }
-        }
-        // OMP carries the MCP payload in details; older xd:// executions nest it under xdev.inner.
-        const details = recordField(resultRecord, "details");
-        const mcpDetails = devicePath?.startsWith("xd://")
-          ? recordField(recordField(details, "xdev"), "inner")
-          : details;
-        const output =
-          isOmp &&
-          toolName.startsWith("mcp__") &&
-          recordString(mcpDetails, "serverName") === "t3-code"
-            ? piToolOutput(
-                {
-                  content:
-                    recordField(mcpDetails, "rawContent") ?? recordField(resultRecord, "content"),
-                  structuredContent: recordField(mcpDetails, "structuredContent"),
-                },
-                toolName,
-              )
-            : piToolOutput(resultRecord, toolName);
-        // Pi strips @ only at the start of the raw argument, before preview trimming.
-        const readPath =
-          toolName === "read"
-            ? (recordString(args, "path") ?? recordString(args, "file_path"))
-                ?.replace(/^@/, "")
-                .trim()
-            : undefined;
-        const viewedImagePath =
-          readPath &&
-          readPath.length <= 4096 &&
-          !/[\r\n]/.test(readPath) &&
-          isWorkspaceImagePreviewPath(readPath)
-            ? readPath
-            : undefined;
         yield* emit({
           type: "turn_item.updated",
           driver,
           turnItem: {
             ...shared,
-            title: toolName,
-            type: "dynamic_tool",
-            ...mcpToolPresentation({ toolName }),
-            toolName,
-            input: args ?? {},
-            ...(output === undefined ? {} : { output }),
-            ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
+            ...piToolPresentation(toolName, args, resultRecord, { isOmp, isError }),
           },
         });
         if (!isOmp && toolName === "subagent") {
           yield* emitSubagentTasks(turn, toolCallId, resultRecord, completed);
         } else if (isOmp && toolName === "task" && completed) {
-          yield* observeOmpTaskResult(turn, toolCallId, details);
+          yield* observeOmpTaskResult(turn, toolCallId, recordField(resultRecord, "details"));
         }
       });
 
@@ -1867,8 +1665,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             subagentId,
             id: taskKey,
             title: task.agent,
-            text: contentText,
-            output: piToolOutput,
           });
         }
         const childThreadId = child?.view?.thread.id ?? null;

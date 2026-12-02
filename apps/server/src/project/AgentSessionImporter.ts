@@ -24,6 +24,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -41,6 +42,8 @@ import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.t
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 import * as ProjectService from "./ProjectService.ts";
+import { ompWorkerEvents } from "./OmpWorkerImportProjection.ts";
+import type { OmpWorkerJournal } from "./OmpJournalImport.ts";
 
 const IMPORT_EVENT_PREFIX = ImportedHistory.AGENT_SESSION_IMPORT_EVENT_PREFIX;
 
@@ -155,6 +158,53 @@ const make = Effect.gen(function* () {
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+  const restoreWorkers = Effect.fn("AgentSessionImporter.restoreWorkers")(function* (
+    parent: OrchestrationV2AppThread,
+    workers: ReadonlyArray<OmpWorkerJournal>,
+  ) {
+    if (!workers.length) return;
+    yield* threadCommands.withLock(
+      parent.id,
+      Effect.gen(function* () {
+        const pending: Array<OrchestrationV2DomainEvent> = [];
+        const desired = ompWorkerEvents(parent, workers, idAllocator.derive);
+        for (const [threadId, events] of Map.groupBy(desired, (event) => event.threadId)) {
+          const records = yield* orchestrator
+            .getThreadRecords(threadId, ["messages", "turnItems", "nodes", "subagents"])
+            .pipe(
+              Effect.asSome,
+              Effect.catchIf(
+                (cause) => isProjectionStoreThreadNotFoundError(cause.cause),
+                () => Effect.succeedNone,
+              ),
+            );
+          const existing = new Map<string, object>();
+          if (Option.isSome(records)) {
+            const r = records.value;
+            for (const row of r.messages) existing.set(`message.updated:${row.id}`, row);
+            for (const row of r.turnItems) existing.set(`turn-item.updated:${row.id}`, row);
+            for (const row of r.nodes) existing.set(`node.updated:${row.id}`, row);
+            for (const row of r.subagents) existing.set(`subagent.updated:${row.id}`, row);
+          }
+          for (const event of events) {
+            if (event.type === "thread.created" && Option.isSome(records)) continue;
+            const stored = existing.get(`${event.type}:${event.payload.id}`);
+            // The event sink assigns turn-item ordinals. Compare the journal-owned fields only.
+            if (
+              stored &&
+              Object.entries(event.payload).every(
+                ([key, value]) =>
+                  key === "ordinal" || Equal.equals(Reflect.get(stored, key), value),
+              )
+            )
+              continue;
+            pending.push({ ...event, id: yield* idAllocator.allocate.event({ threadId }) });
+          }
+        }
+        if (pending.length) yield* eventSink.write({ events: pending });
+      }),
+    );
+  });
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
   ) {
@@ -332,6 +382,7 @@ const make = Effect.gen(function* () {
             );
             if (!current) return false;
             yield* persistRuntime;
+            if (outcome.workers) yield* restoreWorkers(existing.value.thread, outcome.workers);
             yield* runtimes.recordImportedTranscript({ threadId, source });
             importedThreadIds.add(threadId);
             return null;
@@ -468,6 +519,7 @@ const make = Effect.gen(function* () {
           if (committed === null) return false;
           if (committed.length === 0) return null;
           yield* persistRuntime;
+          if (outcome.workers) yield* restoreWorkers(appThread, outcome.workers);
           yield* runtimes.recordImportedTranscript({ threadId, source });
           return true;
         }).pipe(
