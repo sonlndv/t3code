@@ -135,7 +135,10 @@ describe("seedInstalledOmp", () => {
           instance: existing,
         });
         const seed = (dir: string) =>
-          seedInstalledOmp().pipe(Effect.provideService(HostProcess.Environment, { PATH: dir }));
+          settings.getSettings.pipe(
+            Effect.flatMap(seedInstalledOmp),
+            Effect.provideService(HostProcess.Environment, { PATH: dir }),
+          );
         yield* seed(missing);
         expect((yield* settings.getSettings).providerInstances[omp]).toBeUndefined();
         yield* seed(bin);

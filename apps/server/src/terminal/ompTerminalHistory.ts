@@ -6,7 +6,10 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
-import { messageEvents } from "../project/historyMessageEvents.ts";
+import {
+  AGENT_SESSION_IMPORT_EVENT_PREFIX,
+  importedMessageEvents,
+} from "../orchestration-v2/importedHistory.ts";
 
 const decodeMessage = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
@@ -29,7 +32,7 @@ export const makeOmpTerminalHistory = Effect.gen(function* () {
     sessionFile: string,
   ) {
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-terminal-" });
-    const batch = yield* randomUuidV4;
+    const batch = `terminal:${yield* randomUuidV4}`;
     const messages = path.join(directory, "messages.jsonl");
     const extension = path.join(directory, "history.mjs");
     yield* fs.writeFileString(messages, "", { mode: 0o600 });
@@ -65,7 +68,13 @@ export default function (api) {
         Stream.mapEffect((line) => decodeMessage(line)),
         Stream.runForEach((message) =>
           sink.write({
-            events: messageEvents({ threadId, message, index: index++, terminalBatch: batch }),
+            events: importedMessageEvents({
+              prefix: AGENT_SESSION_IMPORT_EVENT_PREFIX,
+              threadId,
+              message,
+              index: index++,
+              batch,
+            }),
           }),
         ),
         Effect.catchCause(() =>

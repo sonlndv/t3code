@@ -131,21 +131,21 @@ export const seedDevReplayInstance = Effect.fn(
 const ompDriver = ProviderDriverKind.make("omp");
 
 export const seedInstalledOmp = Effect.fn("ProviderInstanceRegistryHydration.seedInstalledOmp")(
-  function* () {
+  function* (current: ServerSettings) {
     const settings = yield* Settings.ServerSettingsService;
-    const instances = (yield* settings.getSettings).providerInstances;
+    const instances = current.providerInstances;
     if (
       ManagedProviders.disallowedDriverReason(settings.managedPolicy, ompDriver) !== undefined ||
       Object.values(instances).some((instance) => instance.driver === ompDriver) ||
       (yield* resolveCommandPath("omp")) === null
     )
-      return;
+      return current;
     // An existing Local ACP command can already own "omp". Its thread references must not move.
     let instanceId = defaultInstanceIdForDriver(ompDriver);
     for (let n = 2; Object.hasOwn(instances, instanceId); n++) {
       instanceId = ProviderInstanceId.make(`omp_${n}`);
     }
-    yield* settings.updateProviderInstance({
+    return yield* settings.updateProviderInstance({
       operation: "create",
       instanceId,
       instance: { driver: ompDriver, enabled: true },
@@ -208,14 +208,17 @@ export const layer: Layer.Layer<
     yield* seedDevReplayInstance().pipe(
       Effect.catchCause((cause) => Effect.logWarning("Dev replay agent unavailable", cause)),
     );
-    yield* seedInstalledOmp().pipe(
-      Effect.catchCause((cause) => Effect.logWarning("OMP detection unavailable", cause)),
-    );
     // Subscribe before the seed read so saves during registry construction are queued.
     const settingsChanges = yield* serverSettings.subscribeChanges;
-    const initialSettings: ServerSettings | undefined = yield* serverSettings.getSettings.pipe(
-      Effect.orElseSucceed(() => undefined),
-    );
+    const current = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    const initialSettings =
+      current === undefined
+        ? undefined
+        : yield* seedInstalledOmp(current).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("OMP detection unavailable", cause).pipe(Effect.as(current)),
+            ),
+          );
     const initialConfigMap =
       initialSettings === undefined
         ? ({} as ProviderInstanceConfigMap)

@@ -1,3 +1,4 @@
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -11,6 +12,7 @@ import {
   type ChatAttachment,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanStep,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderRef,
@@ -24,6 +26,7 @@ import {
   type OrchestrationV2UserInputQuestion,
   type ProviderApprovalDecision,
   type ProviderInstanceId,
+  type PlanId,
   type MessageId,
   type OrchestrationV2ProviderTurnTokenUsage,
 } from "@t3tools/contracts";
@@ -216,6 +219,7 @@ const OmpProviderCapabilitiesV2 = {
   ...PiProviderCapabilitiesV2,
   runtimePolicy: { enforcement: "native" },
   subagents: { ...PiProviderCapabilitiesV2.subagents, exposesSubagentThreadIds: true },
+  planning: { ...PiProviderCapabilitiesV2.planning, emitsPlanUpdated: true, emitsTodoList: true },
   threads: {
     ...PiProviderCapabilitiesV2.threads,
     canForkThread: false,
@@ -397,6 +401,7 @@ interface ActivePiTurn {
   interrupted: boolean;
   nativeAborted: boolean;
   ompPromptId?: string;
+  todoPlanId?: PlanId;
   sawAgentActivity: boolean;
   adoptedWake: boolean;
   promptMayBeCommandOnly: boolean;
@@ -1442,7 +1447,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             Effect.andThen(
               Effect.suspend(() => {
                 item.flushScheduled = false;
-                return item.completed ? Effect.void : emitStreamItem(turn, item, true);
+                // Gemini sends an empty text part on tool-use steps; publishing it would leave an empty message.
+                return item.completed || item.text.length === 0
+                  ? Effect.void
+                  : emitStreamItem(turn, item, true);
               }),
             ),
             Effect.forkIn(scope),
@@ -1561,7 +1569,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const startedAt = turn.toolStartedAt.get(toolCallId) ?? emittedAt;
         turn.toolStartedAt.set(toolCallId, startedAt);
         const completed = phase === "end";
-        const isError = event["isError"] === true;
+        const isError =
+          event["isError"] === true ||
+          (isOmp && toolName === "todo" && recordField(event["result"], "isError") === true);
         const resultRecord = completed ? event["result"] : event["partialResult"];
         const outputText = contentText(recordField(resultRecord, "content"));
         const status = completed
@@ -1572,10 +1582,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             : "completed"
           : "running";
         const base = baseItemFields(turn, toolCallId, startedAt, emittedAt, parentToolCallId);
+        const todoSteps =
+          isOmp && toolName === "todo" && completed && !isError
+            ? ompTodoSteps(recordField(recordField(resultRecord, "details"), "phases"))
+            : undefined;
         yield* emitItemNode(
           turn,
           toolCallId,
-          "tool_call",
+          todoSteps === undefined ? "tool_call" : "todo_list",
           status,
           startedAt,
           completed ? emittedAt : null,
@@ -1586,6 +1600,37 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           status,
           completedAt: completed ? emittedAt : null,
         } as const;
+        if (todoSteps !== undefined) {
+          const planId = (turn.todoPlanId ??= yield* idAllocator.allocate.plan({
+            threadId: base.threadId,
+            runId: base.runId,
+            driver,
+          }));
+          yield* emit({
+            type: "plan.updated",
+            driver,
+            plan: {
+              id: planId,
+              threadId: base.threadId,
+              runId: base.runId,
+              nodeId: base.nodeId,
+              kind: "todo_list",
+              status:
+                todoSteps.length === 0
+                  ? "superseded"
+                  : todoSteps.every((step) => step.status === "completed")
+                    ? "completed"
+                    : "active",
+              steps: todoSteps,
+            },
+          });
+          yield* emit({
+            type: "turn_item.updated",
+            driver,
+            turnItem: { ...shared, type: "todo_list", title: null, planId, steps: todoSteps },
+          });
+          return;
+        }
         if (toolName === "bash" || toolName === "powershell") {
           const exitCode =
             recordNumber(recordField(resultRecord, "structuredContent"), "exit_code") ??
@@ -4013,7 +4058,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             images.push({
               type: "image",
               data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
+              mimeType: imageMimeTypeFromBytes(bytes) ?? attachment.mimeType,
             });
           }
         }
@@ -5128,6 +5173,37 @@ interface PiSessionEntry {
 interface PiSessionListing {
   readonly entries: ReadonlyMap<string, PiSessionEntry>;
   readonly leafId: string | null;
+}
+
+function ompTodoSteps(phases: unknown): OrchestrationV2PlanStep[] | undefined {
+  if (!Array.isArray(phases)) return undefined;
+  const steps: OrchestrationV2PlanStep[] = [];
+  for (const phase of phases) {
+    const tasks = recordField(phase, "tasks");
+    if (!Array.isArray(tasks)) return undefined;
+    for (const task of tasks) {
+      const status = recordString(task, "status");
+      if (status === "abandoned") continue;
+      const text = recordString(task, "content")?.trim();
+      if (!text) return undefined;
+      if (
+        status !== "pending" &&
+        status !== "in_progress" &&
+        status !== "completed" &&
+        status !== "blocked"
+      )
+        return undefined;
+      const blocker = recordString(task, "blocker")?.trim();
+      steps.push({
+        id: `step-${steps.length + 1}`,
+        text:
+          status === "blocked" ? `${text} (${blocker ? `blocked: ${blocker}` : "blocked"})` : text,
+        status:
+          status === "in_progress" ? "running" : status === "completed" ? "completed" : "pending",
+      });
+    }
+  }
+  return steps;
 }
 
 function piSessionListing(data: unknown, isOmp = false): PiSessionListing | null {

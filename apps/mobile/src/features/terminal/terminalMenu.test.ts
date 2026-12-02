@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { DEFAULT_TERMINAL_ID } from "@t3tools/contracts";
+import { DEFAULT_TERMINAL_ID, NATIVE_OMP_TERMINAL_ID } from "@t3tools/contracts";
 
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
 
 import {
+  basename,
   nextOpenTerminalId,
   previousLiveTerminalId,
   resolveProjectScriptTerminalId,
@@ -76,6 +77,15 @@ describe("previousLiveTerminalId", () => {
       }),
     ).toBe("term-2");
   });
+
+  it("leaves the shell screen when only the native OMP terminal is live", () => {
+    expect(
+      previousLiveTerminalId({
+        sessions: [makeMenuSession({ terminalId: NATIVE_OMP_TERMINAL_ID, status: "running" })],
+        exitedTerminalId: DEFAULT_TERMINAL_ID,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("resolveProjectScriptTerminalId", () => {
@@ -86,5 +96,16 @@ describe("resolveProjectScriptTerminalId", () => {
       uniqueSuffix: "783c91cc-a413-47c7-8312-c2a5a1f05e40",
     });
     expect(terminalId).not.toBe(DEFAULT_TERMINAL_ID);
+  });
+});
+
+describe("basename", () => {
+  it.each([
+    ["C:\\wt\\repo\\", "repo"],
+    ["/home/u/repo/", "repo"],
+    ["/home/u/team\\repo", "team\\repo"],
+    ["/", "/"],
+  ])("names %s as %s", (input, expected) => {
+    expect(basename(input)).toBe(expected);
   });
 });

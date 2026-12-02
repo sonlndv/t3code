@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useGT, useMessages } from "gt-react-native";
+import { useGT, useMessages, plural, part } from "gt-react-native";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -31,7 +31,7 @@ import { subagentCardElapsed } from "./subagent-card-presentation";
 import { useServerConfigs } from "../../state/entities";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
-import { subagentThreadTarget } from "./threadAgentsPresentation";
+import { subagentThreadTarget, type SubagentThreadTarget } from "./threadAgentsPresentation";
 import { useLinkedThreadReach } from "../../state/linkedThread";
 import { WorkLogBlock } from "./work-log-layout";
 
@@ -122,8 +122,9 @@ export function ThreadSubagentGroup(props: {
   const members = props.activities.flatMap(({ projectedItem }) =>
     projectedItem.item.type === "subagent" ? [projectedItem.item] : [],
   );
+  const source = scopeThreadRef(props.environmentId, members[0]!.threadId);
   const liveAgents = useAtomValue(
-    environmentThreadDetails.threadAtom(scopeThreadRef(props.environmentId, members[0]!.threadId)),
+    environmentThreadDetails.threadAtom(source),
     (thread) => thread?.projection.subagents,
   );
   const agents = members.map((item) => {
@@ -144,9 +145,13 @@ export function ThreadSubagentGroup(props: {
   });
   const reach = useLinkedThreadReach(props.environmentId, agents);
   const grouped = agents.length > 1;
-  const label = gt("{count, plural, one {{count} subagent} other {{count} subagents}}", {
-    count: agents.length,
-  });
+  const label = gt`${plural(
+    { count: agents.length },
+    {
+      one: part`${{ count: agents.length }} subagent`,
+      other: part`${{ count: agents.length }} subagents`,
+    },
+  )}`;
   const summary = summarizeSubagentStatuses(
     agents.map((agent) => agent.status),
     messages,
@@ -156,12 +161,22 @@ export function ThreadSubagentGroup(props: {
   // A task in a linked environment runs a provider instance of that environment.
   const configOf = (item: SubagentItem) =>
     item.remoteChild === undefined ? config : serverConfigs.get(item.remoteChild.environmentId);
+  const openChildThread = (target: SubagentThreadTarget, title: string | null) => {
+    if (target.linked !== undefined) {
+      openLinkedRead(target, target.linked, title, { source });
+      return;
+    }
+    const thread = { environmentId: target.environmentId, threadId: target.threadId };
+    if (!openInspector(source, { type: "thread", ...thread })) {
+      navigation.dispatch(StackActions.push("Thread", thread));
+    }
+  };
   return (
     <WorkLogBlock>
       {grouped ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={gt("{label}, {summary}", { label, summary })}
+          accessibilityLabel={gt`${{ label }}, ${{ summary }}`}
           accessibilityState={{ expanded }}
           onPress={() => props.onToggleRow(props.anchorKey, props.anchorKey)}
           className="min-h-14 flex-row items-center gap-3 rounded-lg py-2 active:bg-subtle"
@@ -220,43 +235,13 @@ export function ThreadSubagentGroup(props: {
                   accessibilityRole={target === null ? undefined : "link"}
                   accessibilityHint={
                     target === null
-                      ? gt("Provider-managed agent")
+                      ? gt`Provider-managed agent`
                       : target.linked === undefined
-                        ? gt("Opens this agent's thread")
-                        : gt("Opens a read-only view of this agent's thread on {label}", {
-                            label: target.linked.label,
-                          })
+                        ? gt`Opens this agent's thread`
+                        : gt`Opens a read-only view of this agent's thread on ${{ label: target.linked.label }}`
                   }
                   disabled={target === null}
-                  onPress={() => {
-                    if (target === null) return;
-                    if (target.linked !== undefined) {
-                      openLinkedRead(target, target.linked, agent.title, {
-                        source: {
-                          environmentId: props.environmentId,
-                          threadId: members[0]!.threadId,
-                        },
-                      });
-                      return;
-                    }
-                    if (
-                      openInspector(
-                        { environmentId: props.environmentId, threadId: members[0]!.threadId },
-                        {
-                          type: "thread",
-                          environmentId: target.environmentId,
-                          threadId: target.threadId,
-                        },
-                      )
-                    )
-                      return;
-                    navigation.dispatch(
-                      StackActions.push("Thread", {
-                        environmentId: String(target.environmentId),
-                        threadId: String(target.threadId),
-                      }),
-                    );
-                  }}
+                  onPress={target === null ? undefined : () => openChildThread(target, agent.title)}
                   className="rounded-lg px-3 py-3 active:bg-subtle"
                 >
                   <SubagentRow
@@ -271,12 +256,7 @@ export function ThreadSubagentGroup(props: {
                     environmentId={props.environmentId}
                     input={agent.continuation}
                     onOpen={(threadId) =>
-                      navigation.dispatch(
-                        StackActions.push("Thread", {
-                          environmentId: props.environmentId,
-                          threadId,
-                        }),
-                      )
+                      openChildThread({ environmentId: props.environmentId, threadId }, agent.title)
                     }
                   />
                 ) : null}

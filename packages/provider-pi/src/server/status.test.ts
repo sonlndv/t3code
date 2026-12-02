@@ -200,7 +200,7 @@ describe("PiProvider", () => {
           );
           assert.notInclude(command.args, "project-extension.js");
           return piRpcProcess({}, Effect.void, {}, [
-            { name: "skill:release", source: "skill" },
+            { name: "skill:poteto-mode", source: "skill" },
             { name: "model", source: "builtin" },
           ]);
         });
@@ -211,12 +211,12 @@ describe("PiProvider", () => {
           OMP_FLAVOR,
         ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
         assert.deepEqual(
-          catalog.skills.map((skill) => skill.invocationText),
-          ["/skill:release"],
+          catalog.skills.map(({ name, invocationText }) => [name, invocationText]),
+          [["poteto-mode", "/skill:poteto-mode"]],
         );
-        assert.notInclude(
+        assert.deepEqual(
           catalog.slashCommands.map((command) => command.name),
-          "model",
+          ["compact"],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );

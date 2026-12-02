@@ -896,6 +896,73 @@ describe("OMP native RPC", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "turns native OMP todo snapshots into checklist steps without losing failed calls",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const runtime = yield* openOmpTestSession(fake);
+        const { takeEvent } = yield* observeRuntime(runtime);
+        fake.queueState({ isSettled: true });
+        const thread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: ompTestSelection,
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, thread, "default", [], "Track work", ompTestSelection);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        const finish = (id: string, phases: unknown, failed = false) =>
+          fake.emit({
+            type: "tool_execution_end",
+            toolCallId: id,
+            toolName: "todo",
+            result: { content: [], details: { phases, storage: "session" }, isError: failed },
+          });
+        const phases = [
+          { name: "Build", tasks: [{ content: "Implement", status: "completed" }] },
+          {
+            name: "Verify",
+            tasks: [
+              { content: "Test", status: "in_progress" },
+              { content: "Ship", status: "pending" },
+              { content: "Obsolete", status: "abandoned" },
+            ],
+          },
+        ];
+        yield* finish("init", phases);
+        const plan = yield* takeEvent((event) => event.type === "plan.updated");
+        if (plan.type !== "plan.updated") throw new Error("Expected the OMP checklist");
+        assert.equal(plan.plan.status, "active");
+        const row = yield* takeEvent((event) => event.type === "turn_item.updated");
+        if (row.type !== "turn_item.updated" || row.turnItem.type !== "todo_list")
+          throw new Error("Expected checklist steps instead of raw tool output");
+        assert.deepEqual(
+          row.turnItem.steps.map(({ text, status }) => [text, status]),
+          [
+            ["Implement", "completed"],
+            ["Test", "running"],
+            ["Ship", "pending"],
+          ],
+        );
+        yield* finish("failed", phases, true);
+        const failed = yield* takeEvent(
+          (event) => event.type === "plan.updated" || event.type === "turn_item.updated",
+        );
+        if (failed.type !== "turn_item.updated") throw new Error("Failed call changed the plan");
+        assert.equal(failed.turnItem.type, "dynamic_tool");
+        assert.equal(failed.turnItem.status, "failed");
+        yield* finish("done", [phases[0]]);
+        yield* finish("clear", []);
+        for (const status of ["completed", "superseded"]) {
+          const update = yield* takeEvent((event) => event.type === "plan.updated");
+          if (update.type !== "plan.updated") throw new Error("Expected a checklist update");
+          assert.equal(update.plan.id, plan.plan.id);
+          assert.equal(update.plan.status, status);
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("keeps native OMP workers and their late results on the spawning turn", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -1759,6 +1826,37 @@ describe("PiAdapterV2", () => {
       const prompt = yield* fake.takeRequest("prompt");
       assert.include(String(prompt["message"]), path);
       assert.deepEqual(prompt["images"], [{ type: "image", data: "AQID", mimeType: "image/png" }]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("sends an image with the media type its bytes have, not the declared one", () =>
+    Effect.gen(function* () {
+      const host = yield* ProviderHost.ProviderHost;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const attachment: ChatAttachment = {
+        id: ChatAttachmentId.make("mislabelled"),
+        type: "image",
+        name: "screenshot.jpg",
+        mimeType: "image/jpeg",
+        sizeBytes: 8,
+      };
+      const path = host.resolveAttachmentPath(attachment)!;
+      yield* fileSystem.writeFile(
+        path,
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+      const fake = yield* makeFakePi;
+      const { runtime } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread, "default", [attachment]);
+      const prompt = yield* fake.takeRequest("prompt");
+      assert.deepEqual(prompt["images"], [
+        { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -3313,8 +3411,8 @@ describe("PiAdapterV2", () => {
           nativeContextEstimate: 307_543,
           modelContextWindow: runtime.getModelContextWindow?.(modelSelection(model)),
         });
-      assert.equal(budget("default"), 16_000);
-      assert.equal(budget("anthropic/large"), 16_000);
+      assert.equal(budget("default"), 64_000);
+      assert.equal(budget("anthropic/large"), 64_000);
       assert.equal(runtime.getModelContextWindow?.(modelSelection("anthropic/small")), 32_000);
       assert.equal(budget("anthropic/small"), 0);
       assert.isUndefined(runtime.getModelContextWindow?.(modelSelection("anthropic/unknown")));
@@ -7531,6 +7629,45 @@ describe("PiAdapterV2", () => {
         status: "completed",
         text: "",
       });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("does not show an empty text block that outlives the stream flush", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      const text = (event: Record<string, unknown>) =>
+        fake.emit({ type: "message_update", assistantMessageEvent: event });
+      // Gemini sends an empty text part on tool-use steps; it stays open past one flush.
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      yield* text({ type: "text_start", contentIndex: 0 });
+      yield* text({ type: "text_delta", contentIndex: 0, delta: "" });
+      yield* fake.emit({ type: "tool_execution_start", toolCallId: "read-call", toolName: "read" });
+      yield* takeEvent((event) => event.type === "turn_item.updated");
+      yield* TestClock.adjust(Duration.millis(120));
+      yield* text({ type: "text_end", contentIndex: 0, content: "" });
+      yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      yield* text({ type: "text_end", contentIndex: 0, content: "Answer" });
+      yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
+      yield* fake.emit({ type: "agent_settled" });
+      const texts: Array<string> = [];
+      while (true) {
+        const event = yield* takeEvent(
+          (event) => event.type === "message.updated" || event.type === "turn.terminal",
+        );
+        if (event.type !== "message.updated") break;
+        texts.push(event.message.text);
+      }
+      assert.deepEqual(texts, ["Answer"]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

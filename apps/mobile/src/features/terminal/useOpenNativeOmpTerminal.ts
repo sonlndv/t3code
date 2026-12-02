@@ -10,6 +10,7 @@ import { useRef, useState } from "react";
 import * as Dialog from "../../components/ui/Dialog";
 import { terminalEnvironment } from "../../state/terminal";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { watchShownPage } from "../threads/threadForkNavigation";
 
 export function useOpenNativeOmpTerminal() {
   const navigation = useNavigation();
@@ -19,6 +20,7 @@ export function useOpenNativeOmpTerminal() {
   const gt = useGT();
   const openOmp = async (thread: EnvironmentThreadShell, workspaceRoot: string) => {
     if (pending.current) return;
+    const stillOnSourcePage = watchShownPage();
     pending.current = true;
     setOpening(true);
     const { environmentId, id: threadId, worktreePath, title } = thread;
@@ -34,7 +36,7 @@ export function useOpenNativeOmpTerminal() {
       pending.current = false;
       setOpening(false);
     });
-    if (!navigation.isFocused()) return;
+    if (!navigation.isFocused() || !stillOnSourcePage()) return;
     if (result._tag === "Success") {
       navigation.dispatch(
         StackActions.push("ThreadTerminal", {
@@ -45,7 +47,7 @@ export function useOpenNativeOmpTerminal() {
         }),
       );
     } else if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      Dialog.alert(gt("Terminal unavailable"), String(squashAtomCommandFailure(result)));
+      Dialog.alert(gt`Terminal unavailable`, String(squashAtomCommandFailure(result)));
     }
   };
   return { opening, openOmp };

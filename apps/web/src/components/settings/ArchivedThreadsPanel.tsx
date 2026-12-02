@@ -50,14 +50,14 @@ const ARCHIVE_ACTIONS = [
   {
     action: "unarchive",
     label: msg("Unarchive"),
-    threadLabel: msg("Unarchive {title}"),
+    threadLabel: ({ title }: { title: string }) => msg`Unarchive ${{ title }}`,
     failureTitle: msg("Failed to unarchive thread"),
     Icon: ArchiveX,
   },
   {
     action: "delete",
-    label: msg("Delete", { $context: "verb, deletes a thread" }),
-    threadLabel: msg("Delete {title}"),
+    label: msg({ context: "verb, deletes a thread" })`Delete`,
+    threadLabel: ({ title }: { title: string }) => msg`Delete ${{ title }}`,
     failureTitle: msg("Failed to delete thread"),
     Icon: Trash2Icon,
   },
@@ -243,7 +243,7 @@ export function ArchivedThreadsPanel() {
         description:
           error instanceof Error
             ? (thrownErrorMessage(error, resolveMessage) ?? error.message)
-            : gt("An error occurred."),
+            : gt`An error occurred.`,
       }),
     );
   };
@@ -290,7 +290,7 @@ export function ArchivedThreadsPanel() {
     reportFailure(
       result._tag === "Failure" ? result : result.value,
       action === "omp"
-        ? gt("Archived thread action failed")
+        ? gt`Archived thread action failed`
         : m(ARCHIVE_ACTIONS.find((entry) => entry.action === action)!.failureTitle),
     );
   };
@@ -305,7 +305,7 @@ export function ArchivedThreadsPanel() {
     const result = await settlePromise(async () => {
       const clicked = await readLocalApi()?.contextMenu.show(
         [
-          ...(canOpenOmp(thread) ? [{ id: "omp", label: gt("Open {app}", { app: "OMP" }) }] : []),
+          ...(canOpenOmp(thread) ? [{ id: "omp", label: gt`Open ${{ app: "OMP" }}` }] : []),
           ...ARCHIVE_ACTIONS.map(({ action, label }) => ({
             id: action,
             label: m(label),
@@ -318,7 +318,7 @@ export function ArchivedThreadsPanel() {
       if (clicked === "omp" || clicked === "unarchive" || clicked === "delete")
         await handleThreadAction(clicked, thread);
     });
-    reportFailure(result, gt("Archived thread action failed"));
+    reportFailure(result, gt`Archived thread action failed`);
   };
 
   const renderRow = (thread: ArchivedThread) => {
@@ -355,7 +355,7 @@ export function ArchivedThreadsPanel() {
                 disabled={pendingKeys.has(threadKey)}
                 onClick={() => void handleThreadAction("omp", thread)}
               >
-                {gt("Open {app}", { app: "OMP" })}
+                {gt`Open ${{ app: "OMP" }}`}
               </Button>
             ) : null}
             {ARCHIVE_ACTIONS.map(({ action, label, threadLabel, Icon }) => (
@@ -366,7 +366,7 @@ export function ArchivedThreadsPanel() {
                     type="button"
                     variant={action === "delete" ? "destructive-outline" : "outline"}
                     size="icon-sm"
-                    aria-label={m(threadLabel, { title: thread.title })}
+                    aria-label={m(threadLabel({ title: thread.title }))}
                     disabled={pendingKeys.has(threadKey)}
                     onClick={() => void handleThreadAction(action, thread)}
                   />
@@ -396,12 +396,12 @@ export function ArchivedThreadsPanel() {
           title={nativeView.title}
           headerAction={
             <Button variant="outline" size="sm" onClick={() => setNativeView(null)}>
-              {gt("Back to archive")}
+              {gt`Back to archive`}
             </Button>
           }
         >
           <p className="px-3 py-2 text-sm text-muted-foreground">
-            {gt("Quit OMP, then unarchive this thread to continue in chat.")}
+            {gt`Quit OMP, then unarchive this thread to continue in chat.`}
           </p>
           <div className="h-[65dvh] min-h-48">
             <Suspense fallback={<Spinner size="sm" />}>
@@ -439,16 +439,16 @@ export function ArchivedThreadsPanel() {
                   <ArchiveIcon className="size-3.5 text-muted-foreground" />
                 )}
                 {isLoadingArchive
-                  ? gt("Loading archived threads")
+                  ? gt`Loading archived threads`
                   : archiveError
-                    ? gt("Could not load archived threads")
-                    : gt("No archived threads")}
+                    ? gt`Could not load archived threads`
+                    : gt`No archived threads`}
               </span>
             }
             description={
               isLoadingArchive
-                ? gt("Checking connected environments.")
-                : (archiveError ?? gt("Archived threads will appear here."))
+                ? gt`Checking connected environments.`
+                : (archiveError ?? gt`Archived threads will appear here.`)
             }
           />
         </SettingsSection>

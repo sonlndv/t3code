@@ -16,7 +16,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useGT } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
-import { waitForThreadShell } from "./threadForkNavigation";
+import { waitForThreadShell, watchShownPage } from "./threadForkNavigation";
 
 export function ContinueWorkerButton(props: {
   readonly environmentId: EnvironmentId;
@@ -25,29 +25,32 @@ export function ContinueWorkerButton(props: {
 }) {
   const gt = useGT();
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
-  const fork = useAtomCommand(threadEnvironment.forkFromRun);
+  const fork = useAtomCommand(threadEnvironment.forkFromRun, { reportFailure: false });
   const [busy, setBusy] = useState(false);
   if (!canOperate) return null;
 
   const open = async () => {
+    const stillOnSourcePage = watchShownPage();
     const result = await fork({
       environmentId: props.environmentId,
       input: { ...props.input, creationSource: "mobile" },
     });
-    if (isAtomCommandInterrupted(result)) return;
+    if (isAtomCommandInterrupted(result) || !stillOnSourcePage()) return;
     if (result._tag === "Failure") {
       const error = squashAtomCommandFailure(result);
-      Dialog.alert(gt("Could not open thread"), error instanceof Error ? error.message : undefined);
+      Dialog.alert(gt`Could not open thread`, error instanceof Error ? error.message : undefined);
       return;
     }
-    if (await waitForThreadShell(scopeThreadRef(props.environmentId, props.input.targetThreadId))) {
+    const ready = await waitForThreadShell(
+      scopeThreadRef(props.environmentId, props.input.targetThreadId),
+    );
+    if (!stillOnSourcePage()) return;
+    if (ready) {
       props.onOpen(props.input.targetThreadId);
     } else {
       Dialog.alert(
-        gt("Fork created"),
-        gt(
-          "Its thread data did not reach this client. Reconnect and try opening it from the thread list.",
-        ),
+        gt`Fork created`,
+        gt`Its thread data did not reach this client. Reconnect and try opening it from the thread list.`,
       );
     }
   };
@@ -57,7 +60,5 @@ export function ContinueWorkerButton(props: {
     void open().finally(() => setBusy(false));
   };
 
-  return (
-    <Button size="compact" label={gt("Continue in chat")} loading={busy} onPress={handleOpen} />
-  );
+  return <Button size="compact" label={gt`Continue in chat`} loading={busy} onPress={handleOpen} />;
 }

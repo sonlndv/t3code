@@ -36,7 +36,7 @@ export function ContinueWorkerButton(props: {
       const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
-        title: gt("Could not open thread"),
+        title: gt`Could not open thread`,
         description: error instanceof Error ? error.message : undefined,
       });
       return;
@@ -46,9 +46,7 @@ export function ContinueWorkerButton(props: {
     } else {
       toastManager.add({
         type: "warning",
-        title: gt(
-          "The fork was created, but its thread data did not reach this client. Reconnect and try opening it from the sidebar.",
-        ),
+        title: gt`The fork was created, but its thread data did not reach this client. Reconnect and try opening it from the sidebar.`,
       });
     }
   };
@@ -60,7 +58,7 @@ export function ContinueWorkerButton(props: {
 
   return (
     <Button size="xs" variant="outline" disabled={busy} onClick={handleOpen}>
-      {gt("Continue in chat")}
+      {gt`Continue in chat`}
     </Button>
   );
 }
