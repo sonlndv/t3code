@@ -52,6 +52,7 @@ export function SubagentRow(props: {
     messages,
   );
   const detail = subagentCardDetail(presentation.detail);
+  const assignment = props.subagent.driver === "omp" ? props.subagent.prompt.trim() : "";
   return (
     <View className="flex-row gap-3">
       <View className="h-5 justify-center">
@@ -95,6 +96,11 @@ export function SubagentRow(props: {
           ) : null}
         </View>
         <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        {assignment && assignment !== presentation.title && assignment !== detail ? (
+          <Text numberOfLines={3} className="text-xs text-foreground-secondary">
+            {assignment}
+          </Text>
+        ) : null}
         {detail ? (
           <Text
             numberOfLines={3}

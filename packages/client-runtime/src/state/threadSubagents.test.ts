@@ -222,6 +222,24 @@ describe("deriveThreadTurnSubagents", () => {
     expect(resolveSubagentPillSegment(turn)?.label).toBe("1/2");
   });
 
+  it("puts live and failed OMP workers first, including in a nested worker thread with no run", () => {
+    const omp = {
+      runId: null,
+      driver: ProviderDriverKind.make("omp"),
+      origin: "provider_native",
+    } as const;
+    const turn = deriveThreadTurnSubagents({
+      runs: [],
+      subagents: [
+        subagent({ ...omp, id: "finished", status: "completed" }),
+        subagent({ ...omp, id: "blocked", status: "failed" }),
+        subagent({ ...omp, id: "live" }),
+      ],
+    });
+    expect(turn?.subagents.map((agent) => agent.id)).toEqual(["live", "blocked", "finished"]);
+    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 working · 1 failed");
+  });
+
   it("keeps the finished agents reachable while their turn is the latest", () => {
     const turn = deriveThreadTurnSubagents({
       runs: [finishedRun],
@@ -231,7 +249,7 @@ describe("deriveThreadTurnSubagents", () => {
       ],
     });
 
-    expect(resolveSubagentPillSegment(turn)?.label).toBe("2 done");
+    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 failed");
   });
 
   it("drops finished agents from the pill once a later turn ran without any", () => {
@@ -318,7 +336,7 @@ describe("deriveThreadTurnSubagents", () => {
     expect(turn?.liveCount).toBe(0);
     expect(turn?.settledCount).toBe(2);
     expect(turn?.subagents).toHaveLength(3);
-    expect(resolveSubagentPillSegment(turn)?.label).toBe("2 done");
+    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 failed");
   });
 
   it("keeps settled workflows reachable without counting idle agents as done", () => {

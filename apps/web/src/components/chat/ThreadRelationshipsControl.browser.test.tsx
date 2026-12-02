@@ -137,7 +137,7 @@ function setup() {
   };
 }
 
-it("opens the active OMP worker directly and earlier workers from the list", async () => {
+it("surfaces working and failed OMP workers ahead of a large finished fanout and opens their transcripts", async () => {
   const projection = makeThreadProjectionFixture();
   const id = ThreadId.make("live-worker");
   const worker = {
@@ -154,7 +154,8 @@ it("opens the active OMP worker directly and earlier workers from the list", asy
     nativeTaskRef: null,
     prompt: "Check the upgrade path",
     title: "Release review",
-    model: null,
+    model: "openai/reviewer",
+    progress: "Checking installer signatures",
     status: "running",
     result: null,
     startedAt: null,
@@ -168,6 +169,15 @@ it("opens the active OMP worker directly and earlier workers from the list", asy
       projection={{
         runs: [],
         subagents: [
+          ...Array.from({ length: 36 }, (_, index) => ({
+            ...worker,
+            id: NodeId.make(`shard-${index}`),
+            childThreadId: ThreadId.make(`transcript-${index}`),
+            title: `Shard ${index}`,
+            model: null,
+            progress: undefined,
+            status: "completed" as const,
+          })),
           {
             ...worker,
             id: NodeId.make("finished"),
@@ -177,7 +187,24 @@ it("opens the active OMP worker directly and earlier workers from the list", asy
             prompt: "Document the migration",
           },
           worker,
-          { ...worker, id: NodeId.make("unprojected"), childThreadId: null },
+          {
+            ...worker,
+            id: NodeId.make("signing"),
+            childThreadId: ThreadId.make("signing-transcript"),
+            title: "Signing audit",
+            status: "failed",
+            result: "Signature mismatch",
+          },
+          {
+            ...worker,
+            id: NodeId.make("unprojected"),
+            childThreadId: null,
+            title: "Packaging",
+            model: null,
+            progress: undefined,
+            status: "failed",
+            result: "Missing signing key",
+          },
           { ...worker, id: NodeId.make("delegated"), origin: "app_owned" },
           { ...worker, id: NodeId.make("other"), driver: ProviderDriverKind.make("pi") },
         ],
@@ -186,19 +213,47 @@ it("opens the active OMP worker directly and earlier workers from the list", asy
     />,
   );
   const active = screen.getByRole("button", {
-    name: /Release review.*Check the upgrade path.*Running/,
+    name: /Release review.*openai\/reviewer.*Check the upgrade path.*Checking installer signatures.*Running/,
   });
   await active.click();
   expect(onOpen).toHaveBeenLastCalledWith(id, environmentId, "primary");
   await active.click({ modifiers: [isMacPlatform(navigator.platform) ? "Meta" : "Control"] });
   expect(onOpen).toHaveBeenLastCalledWith(id, environmentId, "alternate");
-  await screen.getByRole("button", { name: "2 subagents" }).click();
+  const roster = screen.getByRole("button", { name: /40 subagents.*1 working · 2 failed/ });
+  await roster.click();
+  const rows = page.getByRole("menuitem");
+  await expect.element(rows.nth(0)).toMatchTextContent("Checking installer signatures");
+  await expect.element(rows.nth(1)).toMatchTextContent("Signature mismatch");
+  await expect.element(rows.nth(2)).toHaveAccessibleName(/Packaging.*Missing signing key.*Failed/);
+  await expect.element(rows.nth(2)).toHaveAttribute("aria-disabled", "true");
+  await expect.element(rows.nth(3)).toHaveAccessibleName("Shard 0 Check the upgrade path Done");
+  await rows.nth(1).click();
+  expect(onOpen).toHaveBeenLastCalledWith(
+    ThreadId.make("signing-transcript"),
+    environmentId,
+    "primary",
+  );
+  await roster.click();
   await page.getByRole("menuitem", { name: /Release notes.*Document the migration.*Done/ }).click();
   expect(onOpen).toHaveBeenLastCalledWith(
     ThreadId.make("finished-child"),
     environmentId,
     "primary",
   );
+
+  const nestedId = ThreadId.make("nested-worker");
+  await screen.rerender(
+    <OmpWorkersMenu
+      environmentId={environmentId}
+      projection={{
+        runs: [],
+        subagents: [{ ...worker, threadId: id, childThreadId: nestedId, title: "Nested reviewer" }],
+      }}
+      onOpenThread={onOpen}
+    />,
+  );
+  await screen.getByRole("button", { name: /Nested reviewer/ }).click();
+  expect(onOpen).toHaveBeenLastCalledWith(nestedId, environmentId, "primary");
 });
 
 it.each([
