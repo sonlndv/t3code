@@ -148,6 +148,16 @@ export function ProviderIcon(props: ProviderIconProps) {
       </Svg>
     );
   }
+  if (props.provider !== "codex" && props.provider !== "openai") {
+    return (
+      <Text
+        numberOfLines={1}
+        style={{ color: mono, width: size, fontSize: size * 0.65, textAlign: "center" }}
+      >
+        {providerInstanceInitials(props.provider ?? "") || "?"}
+      </Text>
+    );
+  }
 
   return (
     <Svg width={size} height={size} viewBox="100 100 411 411" fill="none">
