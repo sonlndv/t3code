@@ -91,7 +91,7 @@ export function resolvePendingUserInputAnswer(
       ? selectedOptionValues
       : (fallback ?? (question.required ? null : []));
   }
-  return selectedOptionValues[0] ?? fallback ?? (question.required === false ? [] : null);
+  return selectedOptionValues[0] ?? fallback;
 }
 
 export function setPendingUserInputCustomAnswer(
