@@ -1916,14 +1916,16 @@ export const make = Effect.gen(function* () {
         break;
       }
       const entryPath = path.join(sessionsDir, entry);
-      if (
-        !entry.endsWith(".jsonl") &&
-        !Option.exists(
-          yield* fileSystem.lstat(entryPath).pipe(Effect.option),
-          (stats) => stats.type === "Directory",
+      if (!entry.endsWith(".jsonl")) {
+        operationsRemaining--;
+        if (
+          !Option.exists(
+            yield* fileSystem.lstat(entryPath).pipe(Effect.option),
+            (stats) => stats.type === "Directory",
+          )
         )
-      )
-        continue;
+          continue;
+      }
       const filePaths = entry.endsWith(".jsonl")
         ? [entryPath]
         : (yield* readDirectory(entryPath))

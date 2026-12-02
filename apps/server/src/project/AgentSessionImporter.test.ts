@@ -345,7 +345,9 @@ it.effect(
               type: "toolCall",
               name: "task",
               id: "spawn",
-              arguments: { tasks: ids.map((name) => ({ name, task: "Inspect" })) },
+              arguments: {
+                tasks: ids.map((id) => ({ name: id.split(".").at(-1), task: "Inspect" })),
+              },
             },
           ],
         }),
@@ -397,10 +399,26 @@ it.effect(
       yield* TestClock.setTime(DateTime.toEpochMillis(now));
       yield* write(parent, "native-root", null, [
         user,
-        ...tasks(["Review", "Missing", "../outside", "Link", "Wrong"]),
+        ...tasks([
+          "Review",
+          "Missing",
+          "../outside",
+          "Link",
+          "Wrong",
+          "WrongCall",
+          ...Array.from({ length: 150 }, (_, i) => `Absent${i}`),
+        ]),
       ]);
+      const init = (parentToolCallId: string) => ({
+        type: "session_init",
+        id: "init",
+        parentId: null,
+        timestamp,
+        parentToolCallId,
+      });
       yield* write(worker, "native-review", parent, [
-        user,
+        init("spawn"),
+        { ...user, parentId: "init" },
         ...tasks(["Review.Check"]),
         entry("shell", "result", {
           role: "assistant",
@@ -424,9 +442,14 @@ it.effect(
       ]);
       yield* write(path.join(journals, "main", "Hidden.jsonl"), "unreferenced", parent, [user]);
       yield* write(path.join(journals, "main", "Wrong.jsonl"), "wrong", nested, [user]);
+      yield* write(path.join(journals, "main", "WrongCall.jsonl"), "wrong-call", parent, [
+        init("other"),
+        { ...user, parentId: "init" },
+      ]);
       const outside = path.join(tmp, "outside.jsonl");
       yield* write(outside, "unrelated", parent, [user]);
       yield* fs.symlink(outside, path.join(journals, "main", "Link.jsonl"));
+      const missingProbes: string[] = [];
       const scannerContext = yield* Layer.build(
         AgentSessionScanner.layer.pipe(
           Layer.provide(
@@ -456,6 +479,15 @@ it.effect(
               ),
             ),
           ),
+          Layer.provide(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              stat: (file) => {
+                if (path.basename(file).startsWith("Absent")) missingProbes.push(file);
+                return fs.stat(file);
+              },
+            }),
+          ),
         ),
       );
       const importer = yield* makeImporter([], Effect.void, undefined, undefined, undefined, {
@@ -464,6 +496,8 @@ it.effect(
       });
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      expect(missingProbes.length).toBeGreaterThan(0);
+      expect(missingProbes.length).toBeLessThan(100);
       const rootId = ThreadId.make("import:omp:native-root");
       const root = yield* projections.getThreadRecords(rootId, ["subagents", "messages"]);
       expect(root.subagents.map((agent) => agent.nativeTaskRef?.nativeId)).toEqual(["Review"]);

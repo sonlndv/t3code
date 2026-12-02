@@ -14,7 +14,9 @@ When OMP asks a question, answer it in the chat composer. For forms with several
 fields, review each answer and submit them together. OMP receives the answers in
 the same turn.
 
-Above the web or desktop composer, a worker shows its name, task, and status. Select it to read its conversation. When several workers exist, open the **subagents** menu to choose one. Active workers appear first. If a worker delegates again, open its child from the side panel. On mobile, tap a worker in the conversation or open the agents list.
+Open **subagents** above the web or desktop composer to find running or failed workers first. Each worker shows its task and, when OMP reports them, its model and latest progress or result. Select a worker to read its conversation. If it delegated again, open the next worker from the side panel. On mobile, tap a worker in the conversation or open the agents list.
+
+When you import a saved OMP conversation, T3 also imports the worker conversations that OMP saved with it. Open them from the parent thread. If a worker's journal is missing, there is no transcript to open.
 
 To send a follow-up to a completed worker, choose **Continue in chat** on its timeline row. This opens a separate, writable copy of the worker's conversation. Choosing it again opens the same copy. The action is available when T3 can verify the worker's saved journal.
 
