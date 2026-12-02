@@ -319,6 +319,13 @@ export function threadWithQuestion(name: string, question: string): FakeThread {
 
 const parentOf = (thread: FakeThread) => thread.sideChatOf ?? thread.providerSubagentOf;
 
+function rootOf(thread: FakeThread): ThreadId {
+  const parentId = parentOf(thread);
+  if (parentId === undefined) return thread.id;
+  const parent = threads.find((candidate) => candidate.id === parentId);
+  return parent ? rootOf(parent) : parentId;
+}
+
 function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
   const latest = thread.runs.at(-1);
   const modelSelection = thread.modelSelection ?? MODEL;
@@ -336,7 +343,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     ...(thread.issues === undefined ? {} : { issues: thread.issues }),
     ...(thread.pullRequests === undefined ? {} : { pullRequests: thread.pullRequests }),
     lineage: {
-      rootThreadId: parentOf(thread) ?? thread.id,
+      rootThreadId: rootOf(thread),
       parentThreadId: parentOf(thread) ?? null,
       relationshipToParent: thread.providerSubagentOf ? "subagent" : null,
       ...(thread.sideChatOf ? { sideChat: true } : {}),
@@ -536,13 +543,11 @@ const handlers: Record<string, (input: never) => unknown> = {
     );
   },
   [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input: { readonly threadId: ThreadId }) => {
-    const rootOf = (thread: FakeThread) => parentOf(thread) ?? thread.id;
     const requested = threads.find((candidate) => candidate.id === input.threadId);
+    const rootId = requested && rootOf(requested);
     return Effect.succeed({
       snapshotSequence: sequence,
-      threads: requested
-        ? threads.filter((thread) => rootOf(thread) === rootOf(requested)).map(shellOf)
-        : [],
+      threads: rootId ? threads.filter((thread) => rootOf(thread) === rootId).map(shellOf) : [],
     });
   },
   [WS_METHODS.subscribeVcsStatus]: () =>
